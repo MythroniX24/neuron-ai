@@ -35,6 +35,7 @@ Usage (shell):
         --dataset-cache ds.pt --checkpoint-dir checkpoints --epochs 3
 """
 
+import datetime
 import os
 import socket
 
@@ -76,6 +77,7 @@ DEFAULTS = {
     "log_interval": 50,
     "max_seq_len": 1024,
     "backend": None,  # nccl on GPU, gloo on CPU
+    "ddp_timeout_min": 30,  # process-group timeout; 10 min (torch default) is tight on T4
 }
 
 
@@ -273,13 +275,36 @@ def ddp_worker(rank, world_size, cfg, master_port):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
     backend = cfg.get("backend") or ("nccl" if torch.cuda.is_available() else "gloo")
+    if backend == "nccl":
+        # ⚡ FIX: Kaggle's T4 pair sits behind a virtualized PCIe fabric where
+        # NCCL peer-to-peer is unstable. The first all-reduce then hangs until
+        # the 10-minute watchdog kills the run (seen on 2026-12-10). Disabling
+        # P2P/IB makes NCCL use shared memory/TCP, which is stable there.
+        os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+        os.environ.setdefault("NCCL_IB_DISABLE", "1")
+        os.environ.setdefault("NCCL_DEBUG", "WARN")
+        os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
     try:
-        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        # ⚡ FIX: the CUDA device MUST be selected (and passed as device_id) BEFORE
+        # init_process_group. Otherwise rank 1 builds its NCCL communicator on
+        # GPU 0 while its tensors live on GPU 1, and the first all-reduce hangs
+        # (pytorch/pytorch#142356).
         if backend == "nccl":
             torch.cuda.set_device(rank)
             device = f"cuda:{rank}"
+            timeout = datetime.timedelta(minutes=cfg.get("ddp_timeout_min", 30))
+            try:
+                dist.init_process_group(
+                    backend=backend, rank=rank, world_size=world_size,
+                    device_id=torch.device(device), timeout=timeout,
+                )
+            except TypeError:
+                dist.init_process_group(backend=backend, rank=rank,
+                                        world_size=world_size, timeout=timeout)
         else:
             device = "cpu"
+            dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        print(f"  [rank {rank}] {backend} ready on {device}", flush=True)
         _train_rank(rank, world_size, cfg, device, backend)
     finally:
         if dist.is_initialized():
@@ -300,6 +325,10 @@ def launch(cfg, world_size=None):
         world_size = min(2, torch.cuda.device_count() or 1)
     if full.get("dataset_cache"):
         ensure_dataset(full)
+    # The notebook has already built and warmed a single-GPU model. Release the
+    # parent's cached GPU blocks so rank 0 starts with the full device memory.
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     try:
         mp.set_start_method("spawn", force=True)
     except RuntimeError:

@@ -452,21 +452,16 @@ class ContinuumTrainer:
                 ffn_gates=self._collect_ffn_gates(),
             )
 
-        # ⚡ FIX: report batches with zero supervised tokens separately — they
-        # are a curriculum artefact, not a numerical failure, and the epoch
-        # average must not count them as a 0.0 loss.
-        n_supervised = losses.get("n_supervised", 1)
-        if isinstance(n_supervised, int) and n_supervised == 0:
-            return {
-                "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
-                "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
-                "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
-                "empty_batch": 1.0,
-            }
-
         # Gradient accumulation: average loss over accumulation steps
         loss_for_backward = losses["total"] / total_accumulation_steps
 
+        # ⚡ FIX (DDP hang): every rank must take the SAME branch here. When one
+        # rank skipped a micro-step (no supervised tokens, or a NaN/Inf loss)
+        # and the other rank ran backward(), the rank that ran backward waited
+        # forever inside the gradient all-reduce — the exact 600 s NCCL timeout
+        # seen on Kaggle T4 x2. The skip decision is now agreed by all ranks
+        # with one tiny all-reduce.
+        #
         # ⚡ Phase 14: NaN/Inf safety check — CRITICAL for FP16 training stability.
         # If loss is NaN/Inf, skip backward() to prevent NaN gradients from
         # corrupting accumulated gradients from previous micro-steps.
@@ -476,10 +471,34 @@ class ContinuumTrainer:
         # everything was fine), making the NEXT step more likely to overflow!
         # Instead, we just skip this step. On the next normal step, the scaler's
         # built-in inf/nan detection will handle scale reduction if needed.
-        #
-        # We return 0.0 (not NaN) for loss so epoch_loss averaging isn't corrupted.
-        # ⚡ Use torch.isfinite() for single GPU sync (isinf+isnan = 2 syncs, isfinite = 1)
-        if not torch.isfinite(loss_for_backward):
+        n_supervised = losses.get("n_supervised", 1)
+        locally_empty = isinstance(n_supervised, int) and n_supervised == 0
+        locally_nan = (not locally_empty) and not bool(torch.isfinite(loss_for_backward))
+        skip_empty = locally_empty
+        skip_nan = locally_nan
+
+        if self.is_ddp:
+            import torch.distributed as _dist
+            flag = torch.tensor(
+                [1 if locally_empty else 0, 1 if locally_nan else 0],
+                dtype=torch.int32, device=input_ids.device,
+            )
+            _dist.all_reduce(flag, op=_dist.ReduceOp.MAX)
+            skip_empty = bool(flag[0].item())
+            skip_nan = bool(flag[1].item())
+
+        # ⚡ FIX: report batches with zero supervised tokens separately — they
+        # are a curriculum artefact, not a numerical failure, and the epoch
+        # average must not count them as a 0.0 loss.
+        if skip_empty:
+            return {
+                "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
+                "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
+                "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
+                "empty_batch": 1.0,
+            }
+
+        if skip_nan:
             # Log warning so user knows NaN was detected and handled
             print(f"  ⚠️ NaN/Inf loss at step {self.global_step} — skipping (scale factor will self-adjust)")
             # Skip backward — prevents NaN from corrupting accumulated gradients
