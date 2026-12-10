@@ -19,7 +19,9 @@ import random
 from typing import List, Dict, Optional, Iterator, Tuple
 from tqdm import tqdm
 
-from continuum.conversation.template import ChatTemplate, Message, Role
+from continuum.conversation.template import (
+    ChatTemplate, Message, Role, DEFAULT_SYSTEM_PROMPT,
+)
 
 
 # ============================================================================
@@ -217,6 +219,13 @@ class ConversationalDataset:
 
         if not messages:
             return []
+
+        # ⚡ FIX: prepend the system turn the chat UI actually sends. Training
+        # data had none, so a freshly loaded model was asked to continue a
+        # <|system|>…<|end|> prefix it had never seen — a pure train/inference
+        # mismatch that cost response quality on the first turn of every chat.
+        if not any(m.role == Role.SYSTEM for m in messages):
+            messages.insert(0, Message(Role.SYSTEM, DEFAULT_SYSTEM_PROMPT))
 
         # Format full conversation
         formatted = ChatTemplate(add_generation_prompt=False).format_messages(messages)

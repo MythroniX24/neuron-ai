@@ -53,6 +53,7 @@ class ContinuumTrainer:
         device: str = "cpu",
         use_amp: bool = True,
         compile_model: bool = False,
+        compile_mode: str = "auto",  # "auto"/"default" = no CUDA graphs (T4-safe); "max-autotune" = graphs
         use_multi_gpu: bool = True,
         use_parallel_forward: bool = True,
         use_gradient_checkpointing: bool = False,  # ⚡ Phase 8: Save VRAM on embedding output
@@ -60,9 +61,38 @@ class ContinuumTrainer:
     ):
         self.model = model
         self.device = device
+
+        # ⚡ DDP support: when the launcher hands us a DistributedDataParallel
+        # module, keep a plain reference to the inner model for state_dict,
+        # config and attribute access, and remember rank/world size so only
+        # rank 0 writes checkpoints and every rank agrees on validation.
+        self.is_ddp = False
+        self.rank = 0
+        self.world_size = 1
+        _base_model = model
+        if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+            self.is_ddp = True
+            _base_model = model.module
+            try:
+                import torch.distributed as _dist
+                if _dist.is_initialized():
+                    self.rank = _dist.get_rank()
+                    self.world_size = _dist.get_world_size()
+            except Exception:
+                pass
         self.checkpoint_dir = checkpoint_dir
         self.log_interval = log_interval
         self.use_amp = use_amp and (device == "cuda")
+        # ⚡ AMP dtype: fp16 on Turing (T4/P100 — fast half-precision cores) and
+        # bf16 on Ampere+ (A100/L4/4090). bf16 has the same exponent range as
+        # fp32, so it needs NO GradScaler and never skips a step on overflow.
+        self.amp_dtype = torch.float16
+        if self.use_amp:
+            try:
+                if torch.cuda.get_device_capability(0)[0] >= 8:
+                    self.amp_dtype = torch.bfloat16
+            except Exception:
+                pass
         # ⚡ ADL training cadence: 0 keeps the legacy pure-1-loop fast path (the
         # halting head then learns only via the fast-path ponder prior). A
         # positive N schedules every Nth optimizer step as a full-ADL step
@@ -88,8 +118,8 @@ class ContinuumTrainer:
         # they're recomputed during backward. Saves ~15% VRAM at ~5% compute cost.
         if use_gradient_checkpointing and device == "cuda":
             from torch.utils.checkpoint import checkpoint as _cp_checkpoint
-            _orig_embed = model.embedding.embed
-            model.embedding.embed = lambda token_ids: _cp_checkpoint(
+            _orig_embed = _base_model.embedding.embed
+            _base_model.embedding.embed = lambda token_ids: _cp_checkpoint(
                 _orig_embed, token_ids, use_reentrant=False
             )
             print("  ✅ Gradient checkpointing enabled for FactorizedEmbedding (-15% VRAM)")
@@ -101,71 +131,55 @@ class ContinuumTrainer:
         self.use_compiled = False
         self.compile_mode = None
 
-        # ⚡ Phase 7: torch.compile with fullgraph + capture_scalar_outputs
-        # fullgraph=True: entire model in ONE fused kernel (2-3x faster than reduce-overhead)
-        # capture_scalar_outputs: eliminates graph breaks from .item() in ADL inference path
-        if compile_model and device == "cuda":
-            from torch._dynamo import config as _dynamo_config
-            _dynamo_config.capture_scalar_outputs = True
-            # ⚡ Phase 15: Inductor config — force CUDA graphs + aggressive autotuning
+        # ⚡ FIX (compile was dead code): training calls
+        # raw_model.forward_parallel(), NOT the module's __call__. Compiling the
+        # MODULE therefore fused nothing — attribute access reaches the greedy
+        # method on the original module. Compile the training function itself.
+        self._fwd_train = None
+        self._fwd_val = None
+        if self.is_ddp:
+            print("  ℹ️  DDP: torch.compile skipped (use the per-rank plain path)")
+        elif compile_model and device == "cuda":
+            mode = "max-autotune" if compile_mode == "max-autotune" else "default"
             try:
-                from torch._inductor import config as _inductor_config
-                _inductor_config.triton.cudagraphs = True       # Capture static graphs
-                _inductor_config.max_autotune = True             # Benchmark best kernels
-                _inductor_config.coordinate_descent_tuning = True # Heuristic kernel selection
-            except (ImportError, AttributeError):
-                pass  # Older PyTorch versions may not have these settings
-            try:
-                self.model = torch.compile(
-                    self.model,
-                    mode="max-autotune",  # Aggressive kernel fusion + autotuning
-                    fullgraph=True,        # ⚡ Phase 7: Single fused kernel
+                from torch._dynamo import config as _dynamo_config
+                _dynamo_config.capture_scalar_outputs = True
+                if mode == "max-autotune":
+                    # CUDA graphs OOM at T4 batch sizes; only when asked for.
+                    from torch._inductor import config as _inductor_config
+                    _inductor_config.triton.cudagraphs = True
+                    _inductor_config.max_autotune = True
+                    _inductor_config.coordinate_descent_tuning = True
+                    print("  ⏳ max-autotune autotunes kernels at first call (~5 min)...")
+                fwd = torch.compile(
+                    self.raw_model.forward_parallel, mode=mode, fullgraph=False
                 )
-                self.use_compiled = True
-                self.compile_mode = "max-autotune (fullgraph)"
-                print("  ✅ torch.compile: max-autotune fullgraph mode (2-3x speedup)")
-            except Exception:
-                # Fallback: fullgraph may fail if there are graph breaks we missed
-                try:
-                    self.model = torch.compile(
-                        self.model,
-                        mode="reduce-overhead",
-                        fullgraph=False,
-                    )
-                    self.use_compiled = True
-                    self.compile_mode = "reduce-overhead"
-                    print("  ✅ torch.compile: reduce-overhead mode (fullgraph attempt failed)")
-                except Exception as e:
-                    print(f"  ⚠️ torch.compile failed: {e}")
-        if self.use_compiled and self.compile_mode and "max-autotune" in self.compile_mode:
-            print("  ⏳ First step will be slow (~5 min) — max-autotune is autotuning kernels...")
+                self._fwd_train = fwd
+                self._fwd_val = fwd
+                self.compile_mode = mode
+                # torch.compile is lazy — it only fails when first CALLED. Run
+                # one tiny step now so a compiler problem falls back to eager
+                # here, instead of crashing in the middle of an epoch.
+                self._verify_compiled()
+            except Exception as e:
+                print(f"  ⚠️ torch.compile unavailable: {e} — using eager")
+                self._fwd_train = self._fwd_val = None
+                self.use_compiled = False
 
-        # ⚡ FIX (multi-GPU): a second GPU was detected and printed by the
-        # notebook but NEVER USED — the model stayed on cuda:0 and every
-        # step ran on a single T4, wasting ~half the Kaggle T4x2 budget.
-        # Wrap in DataParallel so the batch is split across all visible GPUs.
-        #
-        # Applied AFTER torch.compile on purpose: compiling the inner module
-        # and then wrapping keeps Dynamo's graph intact (wrapping first would
-        # make the replicated forward opaque to the compiler). Parameter
-        # objects are shared, so the optimizer/param_groups built below are
-        # unaffected and gradients are identical to single-GPU — this is a
-        # pure throughput change, not a math change.
-        self.n_gpus = 1
-        # Raw (unwrapped) module reference. DataParallel does NOT forward
-        # attribute access, so `self.model.forward_parallel`, `.num_params`
-        # and `.perception_blocks` would all raise AttributeError. Every
-        # such call site goes through this instead.
-        self.raw_model = self.model
-        if use_multi_gpu and device == "cuda":
-            n_avail = torch.cuda.device_count()
-            if n_avail > 1:
-                self.model = torch.nn.DataParallel(self.model)
-                self.n_gpus = n_avail
-                print(f"  ✅ DataParallel: using {n_avail} GPUs "
-                      f"(per-GPU batch = ceil(batch/{n_avail}))")
-            else:
-                print("  ℹ️  Only 1 GPU visible — training single-GPU")
+        # ⚡ FIX (fake multi-GPU removed): the old code wrapped the model in
+        # DataParallel and reported "using 2 GPUs", but DataParallel only
+        # splits the batch for the module's __call__ — and every training step
+        # calls raw_model.forward_parallel() directly. The wrap was inert AND
+        # harmful: save_checkpoint() then saw the DataParallel wrapper, so
+        # state_dict keys gained a "module." prefix and the exported phone
+        # model could not be loaded. Training runs on ONE GPU; a real 2-GPU
+        # path needs DistributedDataParallel in a separate process.
+        self.n_gpus = self.world_size
+        # Raw module reference — every attribute call goes through this.
+        self.raw_model = _base_model
+        if use_multi_gpu and device == "cuda" and torch.cuda.device_count() > 1:
+            print(f"  ℹ️  {torch.cuda.device_count()} GPUs visible; training uses GPU 0 "
+                  "only (DataParallel cannot split forward_parallel)")
 
         # ⚡ Phase 15: Param Groups — no weight decay on biases, norms, and embeddings.
         # This is standard practice in GPT-3, Llama, etc.:
@@ -177,7 +191,7 @@ class ContinuumTrainer:
         no_decay_patterns = ["bias", "norm.scale", "embed_table", "static_anchors", "slots", "alibi_slopes"]
         decay_params = []
         no_decay_params = []
-        for name, param in model.named_parameters():
+        for name, param in self.raw_model.named_parameters():
             if any(nd in name for nd in no_decay_patterns):
                 no_decay_params.append(param)
             else:
@@ -225,15 +239,14 @@ class ContinuumTrainer:
                     betas=(0.9, 0.95),
                 )
 
-        # ⚡ GradScaler for AMP (prevents gradient underflow in FP16)
-        # Default init_scale=2^16 is well-tested for T4 FP16 training.
-        # Conservative scales can cause underflow on small losses (common early in training).
+        # ⚡ GradScaler for AMP (prevents gradient underflow in FP16).
+        # bf16 has fp32's exponent range, so it needs no scaler and no skips.
         self.scaler = torch.amp.GradScaler(
             "cuda",
-            enabled=self.use_amp,
+            enabled=self.use_amp and self.amp_dtype == torch.float16,
         ) if self.use_amp else None
         if self.use_amp:
-            print("  ✅ AMP mixed precision enabled (FP16 Tensor Cores)")
+            print(f"  ✅ AMP mixed precision enabled ({str(self.amp_dtype).replace('torch.', '')} Tensor Cores)")
         if self.use_parallel_forward:
             print("  ✅ Parallel forward enabled (Perception+Output batched, Core per-token)")
 
@@ -244,7 +257,7 @@ class ContinuumTrainer:
 
         # Loss function
         self.loss_fn = ContinuumLoss(
-            vocab_size=model.config.vocab_size,
+            vocab_size=_base_model.config.vocab_size,
             pad_token_id=0,
         )
 
@@ -262,6 +275,50 @@ class ContinuumTrainer:
         self.total_tokens_processed = 0
 
         os.makedirs(checkpoint_dir, exist_ok=True)
+
+    @staticmethod
+    def _curriculum_window_start(labels: torch.Tensor, seq_len: int) -> int:
+        """Left offset of the training window that keeps every answer.
+
+        Finds the last supervised (label != -100) position in the batch and
+        returns the offset of a `seq_len`-wide window ending just after it.
+        Returns 0 when the batch is short enough, or has no labels at all.
+        """
+        total = labels.shape[1]
+        if total <= seq_len:
+            return 0
+        sup = labels != -100
+        if not bool(sup.any()):
+            return 0
+        # Last supervised index per sample; padded samples contribute -1.
+        idx = torch.arange(total, device=labels.device)
+        last = torch.where(sup, idx, torch.full_like(idx, -1)).max(dim=1).values
+        end = int(last.max().item()) + 1
+        return max(0, min(end - seq_len, total - seq_len))
+
+    def _verify_compiled(self) -> bool:
+        """Run one tiny step through the compiled forward.
+
+        Returns True when it works. On any failure the caller drops to eager,
+        so a compiler bug costs seconds instead of a whole training run.
+        """
+        try:
+            dev = self.device
+            ids = torch.zeros(2, 16, dtype=torch.long, device=dev)
+            with torch.no_grad(), torch.amp.autocast(
+                "cuda", enabled=self.use_amp, dtype=self.amp_dtype
+            ):
+                out = self._fwd_train(ids, core_max_loops=1)
+            _ = out["logits"].shape
+            self.use_compiled = True
+            print(f"  ✅ torch.compile active: {self.compile_mode} mode on forward_parallel")
+            return True
+        except Exception as e:
+            print(f"  ⚠️ torch.compile failed at first call ({type(e).__name__}: {e}) — using eager")
+            self._fwd_train = self._fwd_val = None
+            self.use_compiled = False
+            self.compile_mode = None
+            return False
 
     def _warmup_lr(self, step: int):
         """Linear warmup of learning rate."""
@@ -328,17 +385,30 @@ class ContinuumTrainer:
             if self.scheduler is not None and self._optimizer_step_count > self.warmup_steps:
                 self.scheduler.step()
 
+        # ⚡ FIX (curriculum window): the sequence-length curriculum used to
+        # cut each sample from the RIGHT ([:, :L]). Chat samples carry the
+        # assistant answer at the END, so a short L threw the answer away and
+        # left every label at -100 — the whole first curriculum epoch trained
+        # on nothing (NaN CE before the loss fix, empty-batch skips after it).
+        # Pick ONE window that ends after the last supervised token of every
+        # sample in the batch, so no answer is ever cut, while the window still
+        # shrinks to `seq_len_curriculum` for the speed benefit.
+        win_start = self._curriculum_window_start(batch["labels"], seq_len_curriculum)
+        win_end = win_start + seq_len_curriculum
+        input_ids = batch["input_ids"][:, win_start:win_end]
+        labels = batch["labels"][:, win_start:win_end]
+
         # ⚡ Phase 7: Async data transfer via dedicated CUDA stream
         # Transfer overlaps with backward pass of previous step (compute/transfer overlap)
         if self._transfer_stream is not None:
             with torch.cuda.stream(self._transfer_stream):
-                input_ids = batch["input_ids"][:, :seq_len_curriculum].to(self.device, non_blocking=True)
-                labels = batch["labels"][:, :seq_len_curriculum].to(self.device, non_blocking=True)
+                input_ids = input_ids.to(self.device, non_blocking=True)
+                labels = labels.to(self.device, non_blocking=True)
             # Ensure transfer is complete before using data in forward pass
             torch.cuda.current_stream().wait_stream(self._transfer_stream)
         else:
-            input_ids = batch["input_ids"][:, :seq_len_curriculum].to(self.device, non_blocking=True)
-            labels = batch["labels"][:, :seq_len_curriculum].to(self.device, non_blocking=True)
+            input_ids = input_ids.to(self.device, non_blocking=True)
+            labels = labels.to(self.device, non_blocking=True)
 
         # Zero gradients at START of accumulation
         if accumulation_step == 1:
@@ -348,18 +418,24 @@ class ContinuumTrainer:
         # ⚡ core_max_loops: 1 on the regular fast path; on scheduled full-ADL
         # steps (every adl_train_every-th optimizer step) None lets the Core
         # loop with halting so the halting head sees real CE trade-offs.
-        with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=torch.float16):
+        with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
             adl_step = (
                 self.adl_train_every > 0
                 and is_optimizer_step
                 and self._optimizer_step_count % self.adl_train_every == 0
             )
-            if self.use_parallel_forward:
-                result = self.raw_model.forward_parallel(
-                    input_ids, core_max_loops=None if adl_step else 1
-                )
+            loops = None if adl_step else 1
+            if self.is_ddp:
+                # Must go through the DDP __call__: that is what splits the
+                # batch and synchronises gradients. The model's forward()
+                # dispatch turns this into forward_parallel while training.
+                result = self.model(input_ids, core_max_loops=loops)
+            elif self._fwd_train is not None:
+                result = self._fwd_train(input_ids, core_max_loops=loops)
+            elif self.use_parallel_forward:
+                result = self.raw_model.forward_parallel(input_ids, core_max_loops=loops)
             else:
-                result = self.raw_model.forward(input_ids, core_max_loops=None if adl_step else 1)
+                result = self.raw_model.forward(input_ids, core_max_loops=loops)
             logits = result["logits"]
             ponder_cost = result["ponder_cost"]
 
@@ -375,6 +451,18 @@ class ContinuumTrainer:
                 ponder_cost=ponder_cost,
                 ffn_gates=self._collect_ffn_gates(),
             )
+
+        # ⚡ FIX: report batches with zero supervised tokens separately — they
+        # are a curriculum artefact, not a numerical failure, and the epoch
+        # average must not count them as a 0.0 loss.
+        n_supervised = losses.get("n_supervised", 1)
+        if isinstance(n_supervised, int) and n_supervised == 0:
+            return {
+                "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
+                "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
+                "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
+                "empty_batch": 1.0,
+            }
 
         # Gradient accumulation: average loss over accumulation steps
         loss_for_backward = losses["total"] / total_accumulation_steps
@@ -401,11 +489,22 @@ class ContinuumTrainer:
                 "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
             }
 
+        # ⚡ DDP: skip the gradient all-reduce on every micro-step except the
+        # last one of an accumulation group. DDP reads this flag when the
+        # backward pass runs, so it must stay False until after backward()
+        # (the next forward sets it back to True on its own).
+        _skip_sync = self.is_ddp and not is_optimizer_step
+        if _skip_sync:
+            self.model.require_backward_grad_sync = False
+
         # ⚡ AMP: Backward with GradScaler (prevents FP16 underflow)
         if self.scaler is not None:
             self.scaler.scale(loss_for_backward).backward()
         else:
             loss_for_backward.backward()
+
+        if _skip_sync:
+            self.model.require_backward_grad_sync = True
 
         # Track tokens processed (for throughput monitoring)
         B, L = input_ids.shape
@@ -514,7 +613,7 @@ class ContinuumTrainer:
             # with the (possibly untrained) halting head — val_loops reported
             # 2+ loops for a model trained at 1 loop and val_loss diverged from
             # the training distribution.
-            with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=torch.float16):
+            with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
                 if self.use_parallel_forward:
                     result = self.raw_model.forward_parallel(input_ids, core_max_loops=1)
                 else:
@@ -524,6 +623,12 @@ class ContinuumTrainer:
                         # ⚡ Slices are already contiguous in memory
                 shift_logits = logits[:, :-1, :]
                 shift_labels = labels[:, 1:]
+
+                # ⚡ FIX: CrossEntropyLoss is NaN when every label is -100.
+                # Skip such a batch instead of poisoning val_loss (and
+                # math.exp of it → nan val_ppl).
+                if not torch.any(shift_labels != -100):
+                    continue
 
                 ce = nn.functional.cross_entropy(
                     shift_logits.reshape(-1, shift_logits.shape[-1]),
@@ -537,6 +642,19 @@ class ContinuumTrainer:
             total_ce += ce_val
             total_loops += result["n_loops"]
             n_batches += 1
+
+        # ⚡ DDP: each rank validates its own shard. Average the totals so
+        # every rank gets the same number (needed: they must agree on which
+        # epoch is "best", or they save different checkpoints).
+        if self.is_ddp:
+            import torch.distributed as _dist
+            t = torch.tensor([total_loss, total_ce, total_loops, float(n_batches)],
+                             device=self.device if self.device == "cuda" else "cpu",
+                             dtype=torch.float64)
+            _dist.all_reduce(t, op=_dist.ReduceOp.SUM)
+            total_loss, total_ce, total_loops, n_batches = (
+                t[0].item(), t[1].item(), t[2].item(), int(t[3].item())
+            )
 
         return {
             "val_loss": total_loss / max(n_batches, 1),
@@ -580,6 +698,24 @@ class ContinuumTrainer:
         # ⚡ FIX: Calculate optimizer steps (accounting for gradient accumulation)
         self._total_optimizer_steps = max(1, total_steps // grad_accum_steps)
 
+        # ⚡ FIX: cap warmup at 25% of the run. The Kaggle config asks for
+        # warmup_steps=500 on a ~1080-optimizer-step run — 46% of the whole
+        # schedule spent ramping up, so the model does almost all its training
+        # below full learning rate. A capped warmup keeps the early-stability
+        # benefit (the effective batch is large) and gives the cosine schedule
+        # room to actually run.
+        warmup_cap = max(1, int(self._total_optimizer_steps * 0.25))
+        if self.warmup_steps > warmup_cap:
+            print(f"  ⚡ Warmup capped: {self.warmup_steps} → {warmup_cap} steps "
+                  f"(25% of {self._total_optimizer_steps} optimizer steps)")
+            self.warmup_steps = warmup_cap
+
+        # ⚡ FIX: the sequence-length ramp must FINISH before the run ends.
+        # With the old defaults (3 warmup epochs) on a 2-epoch run, epoch 2
+        # reached only L≈192 of the 512 target — long sequences were never
+        # trained at all.
+        if num_epochs > 1:
+            seq_len_warmup_epochs = max(1, min(seq_len_warmup_epochs, num_epochs - 1))
         # ⚡ FIX: Create CosineAnnealingLR — was NEVER created!
         # Without this, LR stayed flat at base_lr after warmup → worse final convergence.
         # Cosine decay from base_lr to 1% of base_lr over remaining steps after warmup.
@@ -629,9 +765,23 @@ class ContinuumTrainer:
                 # ⚡ Also empty CUDA caching allocator to prevent fragmentation over long runs
                 torch.cuda.synchronize()
 
-            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{num_epochs} (L={seq_len})")
+            # ⚡ DDP: reshuffle each rank's batch order per epoch.
+            if hasattr(train_loader, "batch_sampler") and hasattr(
+                    train_loader.batch_sampler, "set_epoch"):
+                train_loader.batch_sampler.set_epoch(epoch)
+
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{num_epochs} (L={seq_len})",
+                        disable=self.rank != 0)
+            n_batches = len(train_loader)
             for batch_idx, batch in enumerate(pbar):
                 accum_idx = (batch_idx % grad_accum_steps) + 1
+                # ⚡ FIX: flush the last, partial accumulation group instead of
+                # dropping it. When len(train_loader) is not a multiple of
+                # grad_accum_steps, those trailing micro-batches used to be
+                # thrown away (their gradients were zeroed by the next epoch's
+                # first micro-step), so their data never reached the weights.
+                if batch_idx == n_batches - 1 and accum_idx != grad_accum_steps:
+                    accum_idx = grad_accum_steps
                 metrics = self.train_step(
                     batch,
                     seq_len_curriculum=seq_len,
@@ -671,7 +821,8 @@ class ContinuumTrainer:
             print(f"Epoch {epoch+1}: loss={avg_loss:.4f}, val_loss={val_loss:.4f}, "
                   f"val_ppl={val_metrics['val_ppl']:.1f}, "
                   f"loops={val_metrics['val_loops']:.1f}, "
-                  f"time={epoch_time:.0f}s")
+                  f"time={epoch_time:.0f}s, "
+                  f"{self.total_tokens_processed/max(time.time()-self.training_start_time, 1):.0f} tok/s")
 
             # Checkpoint
             is_best = val_loss < self.best_val_loss
@@ -679,6 +830,13 @@ class ContinuumTrainer:
                 self.best_val_loss = val_loss
 
             self.save_checkpoint(epoch, is_best=is_best)
+
+        # ⚡ Real throughput numbers — needed to answer "how long does it take".
+        total_time = time.time() - self.training_start_time
+        print(f"\nTraining done: {total_time/60:.1f} min, "
+              f"{self.total_tokens_processed:,} tokens, "
+              f"{self.total_tokens_processed/max(total_time, 1):,.0f} tokens/s, "
+              f"{total_time/max(self._optimizer_step_count, 1)*1000:.0f} ms/optimizer step")
 
         return {
             "train_losses": self._history_train_losses,
@@ -692,7 +850,7 @@ class ContinuumTrainer:
         # ⚡ FIX: Handle torch.compile — access original module for state_dict and config
         # When model is compiled, self.model is an OptimizedModule wrapper.
         # state_dict() works but .config attribute is on the original module.
-        orig_model = getattr(self.model, '_orig_mod', self.model)
+        orig_model = self.raw_model
         checkpoint = {
             "epoch": epoch,
             "global_step": self.global_step,
@@ -701,6 +859,10 @@ class ContinuumTrainer:
             "best_val_loss": self.best_val_loss,
             "config": orig_model.config,
         }
+
+        # ⚡ DDP: all ranks hold identical weights — only rank 0 writes.
+        if self.rank != 0:
+            return
 
         path = os.path.join(self.checkpoint_dir, f"checkpoint_epoch_{epoch+1}.pt")
         torch.save(checkpoint, path)

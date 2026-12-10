@@ -817,6 +817,16 @@ class ContinuumModel(nn.Module):
                 'n_loops': Average number of core loops used (for monitoring)
                 'ponder_cost': Ponder cost value (for training loss)
         """
+        # ⚡ DDP training dispatch: DistributedDataParallel only splits and
+        # synchronises the module's __call__. Training needs the parallel
+        # forward, so when `_train_parallel` is set (by the DDP launcher) a
+        # plain forward() call IS the parallel training forward. Without this,
+        # DDP runs the sequential token loop and never syncs gradients.
+        if (getattr(self, "_train_parallel", False) and self.training
+                and glt_states is None and window_caches is None
+                and token_ids.dim() == 2):
+            return self.forward_parallel(token_ids, core_max_loops=core_max_loops)
+
         B, seq_len = token_ids.shape
         device = token_ids.device
         dtype = self.embedding.embed_table.weight.dtype

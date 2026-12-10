@@ -595,6 +595,25 @@ class PersistentMemoryBank(nn.Module):
         nn.init.normal_(self.W_update.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.W_update.bias)
 
+        # ⚡ FIX: snapshot the slot content the bank was built OR with (and
+        # refresh it whenever weights are loaded). reset() puts the bank back
+        # to this state. It used to call nn.init.normal_, which re-RANDOMISED
+        # the slots — so every new conversation (start_conversation() →
+        # pmb.reset()) threw away the slot values learned in training. Plain
+        # attribute, not a buffer: the checkpoint state_dict is unchanged.
+        self._slot_init = self.slots.detach().clone()
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        """Keep the reset snapshot in sync with loaded weights."""
+        key = prefix + "slots"
+        if key in state_dict:
+            self._slot_init = state_dict[key].detach().clone()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict,
+            missing_keys, unexpected_keys, error_msgs,
+        )
+
     def read(self, query: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
         """
         Read top-k most similar slots given a query.
@@ -669,8 +688,13 @@ class PersistentMemoryBank(nn.Module):
         self.slots.data.copy_(new_slots.data)
 
     def reset(self):
-        """Reset all slots to their initial learned values."""
-        nn.init.normal_(self.slots, mean=0.0, std=0.02)
+        """Reset all slots to their initial learned values.
+
+        ⚡ FIX: restores the build-time / checkpoint-loaded slot content
+        instead of drawing fresh random values, so a new conversation starts
+        from the memory state the model was actually trained with.
+        """
+        self.slots.data.copy_(self._slot_init.to(self.slots.device, self.slots.dtype))
 
     def serialize(self) -> torch.Tensor:
         """Return slots as a flat tensor for save/load."""

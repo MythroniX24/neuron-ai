@@ -80,6 +80,24 @@ class ContinuumLoss(nn.Module):
         """
         B, L, V = logits.shape
 
+        # ⚡ FIX: a batch can contain NO supervised token at all. The trainer's
+        # sequence-length curriculum truncates each sample to [:L], which can
+        # cut the assistant answer away completely (short L, long user turn).
+        # nn.CrossEntropyLoss returns NaN when every target is ignore_index,
+        # so the whole step was discarded as "NaN/Inf loss" and a first epoch
+        # could train on nothing at all. Return a graph-connected zero instead:
+        # backward still works, the step is simply a no-op.
+        if not torch.any(targets != -100):
+            zero = logits.sum() * 0.0
+            return {
+                "total": zero,
+                "ce": zero.detach(),
+                "ponder": zero.detach(),
+                "sparsity": zero.detach(),
+                "memory": zero.detach(),
+                "n_supervised": 0,
+            }
+
         # 1. Next-token cross-entropy (primary signal)
         ce = self.ce_loss(
             logits.reshape(B * L, V),
@@ -119,6 +137,7 @@ class ContinuumLoss(nn.Module):
             "ponder": ponder,
             "sparsity": sparsity,
             "memory": memory,
+            "n_supervised": int((targets != -100).sum()),
         }
 
     def anneal_weights(self, step: int, total_steps: int):

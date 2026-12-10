@@ -223,6 +223,9 @@ def chat():
     temperature = _clamp_param(data.get("temperature", 0.8), 0.01, 2.0, 0.8)
     top_k = int(_clamp_param(data.get("top_k", 40), 1, 200, 40))
     top_p = _clamp_param(data.get("top_p", 0.9), 0.05, 1.0, 0.9)
+    repetition_penalty = _clamp_param(
+        data.get("repetition_penalty", 1.15), 1.0, 2.0, 1.15
+    )
     max_tokens = int(_clamp_param(data.get("max_tokens", 256), 1, 2048, 256))
 
     if not message:
@@ -242,6 +245,7 @@ def chat():
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
+                repetition_penalty=repetition_penalty,
                 stream=False,
             )
 
@@ -259,6 +263,9 @@ def chat_stream():
     temperature = _clamp_param(data.get("temperature", 0.8), 0.01, 2.0, 0.8)
     top_k = int(_clamp_param(data.get("top_k", 40), 1, 200, 40))
     top_p = _clamp_param(data.get("top_p", 0.9), 0.05, 1.0, 0.9)
+    repetition_penalty = _clamp_param(
+        data.get("repetition_penalty", 1.15), 1.0, 2.0, 1.15
+    )
     max_tokens = int(_clamp_param(data.get("max_tokens", 256), 1, 2048, 256))
 
     if not message:
@@ -283,6 +290,7 @@ def chat_stream():
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
+                    repetition_penalty=repetition_penalty,
                     stream=True,
                 ):
                     yield f"data: {json.dumps({'token': token, 'done': False})}\n\n"

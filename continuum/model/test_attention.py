@@ -116,6 +116,7 @@ def test_persistent_memory_bank():
     # Write: update slots based on chunk summary
     chunk = torch.randn(B, d_mem)
     old_slots = pmb.slots.data.clone()
+    initial_slots = pmb.slots.data.clone()
     pmb.write(chunk)
     # Slots should have changed
     assert not torch.equal(pmb.slots.data, old_slots), "PMB slots should change after write"
@@ -128,9 +129,18 @@ def test_persistent_memory_bank():
     pmb2.deserialize(saved)
     assert torch.equal(pmb2.slots.data, pmb.slots.data)
 
-    # Reset
+    # Reset — restores the slots the bank started with (build-time values),
+    # NOT fresh random noise, so a trained memory bank survives "new chat".
     pmb.reset()
-    assert not torch.equal(pmb.slots.data, old_slots)
+    assert torch.allclose(pmb.slots.data, initial_slots), \
+        "reset() must undo the write and restore the initial slot content"
+    # Loading weights must move the snapshot, so reset() after a checkpoint
+    # load still restores the trained values.
+    trained = torch.randn_like(pmb.slots)
+    pmb.load_state_dict({**pmb.state_dict(), "slots": trained})
+    pmb.reset()
+    assert torch.allclose(pmb.slots.data, trained), \
+        "reset() must restore checkpoint-loaded slot content"
 
     print(f"✓ PersistentMemoryBank: {n_slots} slots, read/write/serialize work")
 

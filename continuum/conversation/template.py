@@ -14,6 +14,16 @@ from typing import List, Optional, Dict, Tuple
 import re
 
 
+# ⚡ FIX: ONE default system prompt, shared by training and inference.
+# The dataset used to train with no <|system|> turn at all, while the UI and
+# ConversationManager always opened with one — so every chat ran the model on
+# a template prefix it had never seen in training. Both sides now use this.
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Continuum, a helpful, harmless, and honest AI assistant. "
+    "You respond concisely and accurately."
+)
+
+
 class Role(Enum):
     SYSTEM = "system"
     USER = "user"
@@ -148,7 +158,7 @@ class Conversation:
     
     def __init__(
         self,
-        system_prompt: str = "You are Continuum, a helpful, harmless, and honest AI assistant. You respond concisely and accurately.",
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_history_turns: int = 10,
         template: Optional[ChatTemplate] = None,
     ):
