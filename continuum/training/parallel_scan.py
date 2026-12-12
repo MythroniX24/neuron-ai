@@ -386,17 +386,24 @@ def _glt_scan_einsum_chunked_with_state(
     if chunk_size >= L:
         return _glt_scan_einsum_with_state(k, v, q, gamma, iota, initial_state)
 
-    state = initial_state
+    # ⚡ SPEED/PRECISION: keep the carried state in FP32 between chunks. The
+    # scan already computes in FP32; the old code cast the state back to the
+    # input dtype (FP16 under AMP) at every chunk boundary, so a small chunk
+    # added a rounding step per boundary. With an FP32 carry, moving from a
+    # 128-token chunk to 64 (half the scan compute, see _glt_einsum_chunk)
+    # changes the result by FP32 rounding only — the recurrence is the same.
+    state = initial_state.float() if initial_state is not None else None
     outputs = []
     for start in range(0, L, chunk_size):
         end = min(start + chunk_size, L)
-        h_c, state = _glt_scan_einsum_with_state(
+        h_c, state_out = _glt_scan_einsum_with_state(
             k[:, start:end], v[:, start:end], q[:, start:end],
             gamma[:, start:end], iota[:, start:end],
             initial_state=state,
         )
+        state = state_out.float()
         outputs.append(h_c)
-    return torch.cat(outputs, dim=1), state
+    return torch.cat(outputs, dim=1), state.to(k.dtype)
 
 
 def glt_parallel_forward(

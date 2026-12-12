@@ -247,6 +247,12 @@ def _train_rank(rank, world_size, cfg, device, backend):
         model, device_ids=[rank] if backend == "nccl" else None,
         output_device=rank if backend == "nccl" else None,
         find_unused_parameters=True,
+        # ⚡ SPEED: all-reduce straight out of the gradient buckets (no extra
+        # copy per parameter) and skip the per-forward buffer broadcast — every
+        # rank starts from the same weights and no buffer changes in forward.
+        # Same gradients, same math, less DDP overhead per step.
+        gradient_as_bucket_view=True,
+        broadcast_buffers=False,
     )
 
     trainer = ContinuumTrainer(

@@ -179,10 +179,12 @@ class ContinuumTrainer:
         # on cuda:1. Report the truth for the process type we are in.
         if self.is_ddp:
             print(f"  ✅ DDP: {self.world_size} GPU processes; this rank is "
-                  f"{self.rank} on {device}")
+                  f"{self.rank} on {device} ({torch.cuda.get_device_name(device)})")
         elif use_multi_gpu and device == "cuda" and torch.cuda.device_count() > 1:
-            print(f"  ℹ️  {torch.cuda.device_count()} GPUs visible; this run uses GPU 0 "
-                  "only (start with the DDP launcher to use both)")
+            print(f"  ℹ️  Single-process trainer: {torch.cuda.device_count()} GPUs "
+                  f"visible, this process uses {device} only. Training on both "
+                  "GPUs runs through the DDP launcher (one process per GPU), "
+                  "not through this object.")
 
         # ⚡ Phase 15: Param Groups — no weight decay on biases, norms, and embeddings.
         # This is standard practice in GPT-3, Llama, etc.:

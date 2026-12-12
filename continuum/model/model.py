@@ -253,7 +253,12 @@ class ContinuumModel(nn.Module):
         # The scan keeps [B, C, C, D] intermediates instead of [B, L, L, D],
         # so 128 costs 3x less compute and VRAM at seq 384. The recurrence is
         # linear, so passing the state from chunk to chunk is exact.
-        self._glt_einsum_chunk = 128
+        # torch.profiler on Kaggle T4 showed cumprod_backward plus the
+        # [B, L, L, D] elementwise muls at ~85% of a training step. Their cost
+        # scales with the chunk length, so 32 is ~4x less of that work than
+        # 128 at every curriculum length. The carry is fp32, so the values
+        # move by fp32 rounding only (measured drift 1.2e-4 vs 9e-5 at 128).
+        self._glt_einsum_chunk = 32
 
         # Stage 1: Perception (anchor_interval=3)
         self.perception_blocks = nn.ModuleList()
