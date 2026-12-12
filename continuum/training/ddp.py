@@ -225,7 +225,12 @@ def _train_rank(rank, world_size, cfg, device, backend):
                   # tokenized, so this only costs host RAM, never quality.
                   prefetch_factor=cfg.get("prefetch_factor", 4) if cfg["num_workers"] > 0 else None)
     train_loader = DataLoader(train_ds, batch_sampler=train_sampler, **common)
-    val_loader = DataLoader(val_ds, batch_sampler=val_sampler, **common)
+    # Validation runs in the main process. Spawning worker processes here makes
+    # torch share the whole token tensor through /dev/shm, and on Kaggle that
+    # raised "unable to mmap ... Cannot allocate memory" at the end of epoch 1.
+    # Val batches are cheap (one pass, no backward), so no workers are needed.
+    val_loader = DataLoader(val_ds, batch_sampler=val_sampler, num_workers=0,
+                            collate_fn=_collate, pin_memory=(backend == "nccl"))
 
     if rank == 0:
         print(f"  DDP: {world_size} processes, {len(train_idx)} train / "
