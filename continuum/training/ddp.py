@@ -65,15 +65,20 @@ DEFAULTS = {
     "tier": "max",
     "vocab_size": 3834,
     "epochs": 3,
-    "batch_size": 24,
+    "batch_size": 16,
     "grad_accum": 4,
-    "seq_len_start": 64,
-    "seq_len_end": 128,
+    # ⚡ QUALITY: the old 64→128 curriculum cut most answers. Dolly+Alpaca
+    # answers are ~98 supervised tokens at the median and ~289 at p90, so a
+    # 128-token window trained the model on half-finished replies (it never
+    # saw an answer end). 384 keeps 96% of answers whole.
+    "seq_len_start": 128,
+    "seq_len_end": 384,
     "warmup_steps": 200,
     "learning_rate": 3e-4,
     "weight_decay": 0.1,
     "max_grad_norm": 1.0,
     "num_workers": 2,
+    "prefetch_factor": 4,  # batches queued per loader worker (GPU never starves)
     "log_interval": 50,
     "max_seq_len": 1024,
     "backend": None,  # nccl on GPU, gloo on CPU
@@ -214,7 +219,11 @@ def _train_rank(rank, world_size, cfg, device, backend):
     )
     common = dict(num_workers=cfg["num_workers"], collate_fn=_collate,
                   pin_memory=(backend == "nccl"),
-                  persistent_workers=cfg["num_workers"] > 0)
+                  persistent_workers=cfg["num_workers"] > 0,
+                  # ⚡ SPEED: keep 4 batches queued per worker so the GPU never
+                  # waits on the next batch. Bucketed batches are already
+                  # tokenized, so this only costs host RAM, never quality.
+                  prefetch_factor=cfg.get("prefetch_factor", 4) if cfg["num_workers"] > 0 else None)
     train_loader = DataLoader(train_ds, batch_sampler=train_sampler, **common)
     val_loader = DataLoader(val_ds, batch_sampler=val_sampler, **common)
 

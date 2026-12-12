@@ -297,3 +297,76 @@ def test_parallel_scan_matches_sequential_reference():
         f"einsum+initial_state final_state drift vs chunked: "
         f"max diff {(fs_f - fs_c).abs().max().item():.6f}"
     )
+
+
+def test_parallel_forward_matches_sequential_decode():
+    """Teacher-forced training path must equal token-by-token inference.
+
+    Anchor Attention had four train/inference mismatches, each of which was
+    invisible to a loss-only check:
+      - ALiBi used pos[j] - pos[i] (clamped to 0), so training had NO recency
+        penalty while decode applied a real one;
+      - the teacher-forced path keyed over the WHOLE chunk instead of the
+        local window;
+      - decode updated the window cache AFTER attention (no self-attention)
+        and applied an off-by-one slot bias;
+      - unfilled window slots (zero K rows) were not masked, so the first
+        window_size decoded tokens were computed from near-zero context.
+    A model trained on one pattern and run on another produces fluent-looking
+    nonsense. This pins the two paths together.
+    """
+    torch.manual_seed(0)
+    model = create_continuum_nano().eval()
+    for L in (1, 2, 20, 60):
+        ids = torch.randint(5, 3000, (1, L))
+        with torch.no_grad():
+            par = model.forward_parallel(ids, core_max_loops=1)["logits"].float()
+            seq = model.forward(ids, core_max_loops=1)["logits"].float()
+        max_diff = (par - seq).abs().max().item()
+        assert max_diff < 1e-3, f"L={L}: parallel vs sequential logits differ by {max_diff:.4f}"
+
+
+def test_chunked_einsum_scan_matches_full_scan():
+    """The chunked einsum scan must give the SAME values as one long scan.
+
+    Training now runs the GLT scan in 128-token chunks (3x less compute and
+    VRAM at seq 384). The recurrence is linear, so carrying the state from
+    chunk to chunk is exact — this test pins that down for odd lengths and
+    for a non-zero initial state.
+    """
+    import torch as _t
+    from continuum.training.parallel_scan import glt_parallel_forward_with_state
+
+    _t.manual_seed(0)
+    B, D = 2, 24
+    for L, chunk in ((1, 32), (33, 32), (130, 64), (200, 128)):
+        r = _t.sigmoid(_t.randn(B, L, D))
+        Wo = _t.randn(D, D)
+        k = _t.randn(B, L, D)
+        v = _t.randn(B, L, D)
+        q = _t.randn(B, L, D)
+        gamma = _t.sigmoid(_t.randn(B, L, D))
+        iota = _t.sigmoid(_t.randn(B, L, D))
+
+        o_f, fs_f = glt_parallel_forward_with_state(k, v, q, gamma, iota, r, Wo)
+        o_c, fs_c = glt_parallel_forward_with_state(
+            k, v, q, gamma, iota, r, Wo, einsum_chunk=chunk
+        )
+        assert _t.allclose(o_f, o_c, atol=1e-5, rtol=1e-4), (
+            f"L={L} chunk={chunk}: output drift {(o_f - o_c).abs().max().item():.2e}"
+        )
+        assert _t.allclose(fs_f, fs_c, atol=1e-5, rtol=1e-4), (
+            f"L={L} chunk={chunk}: final_state drift {(fs_f - fs_c).abs().max().item():.2e}"
+        )
+
+        S0 = _t.randn(B, D, D)
+        o_f, fs_f = glt_parallel_forward_with_state(
+            k, v, q, gamma, iota, r, Wo, initial_state=S0
+        )
+        o_c, fs_c = glt_parallel_forward_with_state(
+            k, v, q, gamma, iota, r, Wo, initial_state=S0, einsum_chunk=chunk
+        )
+        assert _t.allclose(o_f, o_c, atol=1e-5, rtol=1e-4), (
+            f"L={L} chunk={chunk}: initial-state output drift "
+            f"{(o_f - o_c).abs().max().item():.2e}"
+        )

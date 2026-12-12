@@ -131,8 +131,13 @@ class AnchorAttention(nn.Module):
         # Shape: [1, n_heads, 1, window_size] — matches alibi_attn_mask layout
         # [1, n_heads, 1, T]; allows direct slice assignment without
         # broadcasting errors. Uses .reshape() for PyTorch 2.10+ robustness.
+        # ⚡ FIX (off-by-one): the LAST slot holds the current token (distance 0)
+        # and the first slot the oldest (distance window_size-1). The old
+        # (window_size - slot) form gave the current token a -slope penalty and
+        # every window key an extra -slope, so decode's window-vs-anchor balance
+        # never matched the teacher-forced path (which uses -slope * distance).
         slots = torch.arange(self.window_size).float()
-        alibi_full = -self.alibi_slopes.view(self.n_heads, 1) * (self.window_size - slots).view(1, -1)
+        alibi_full = -self.alibi_slopes.view(self.n_heads, 1) * ((self.window_size - 1) - slots).view(1, -1)
         self.register_buffer("alibi_bias_full", alibi_full.reshape(1, self.n_heads, 1, self.window_size))
 
         # Runtime flex policy: flex_attention is only a win when fused by
@@ -453,7 +458,12 @@ class AnchorAttention(nn.Module):
                 # shape-compatible. Mask [1, H, L, T] broadcasts with scores
                 # [B, H, L, T] over the batch dim.
                 pos = torch.arange(L, device=x.device, dtype=q.dtype)
-                rel_dist = (pos.unsqueeze(0) - pos.unsqueeze(1)).clamp_min(0)  # [L, L] dist[i,j] = i-j
+                # ⚡ FIX: this used to be pos[j] - pos[i], i.e. NEGATIVE for every
+                # visible (j <= i) key and clamped to 0. The teacher-forced path
+                # therefore had NO ALiBi penalty at all, while decode applied a
+                # real recency decay — a silent train/inference mismatch. The
+                # distance that matters is i - j.
+                rel_dist = (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0)  # [L, L] dist[i,j] = i-j
                 alibi_attn_mask = torch.zeros(
                     1, self.n_heads, L, total_kv_len, device=x.device, dtype=q.dtype
                 )
@@ -465,6 +475,18 @@ class AnchorAttention(nn.Module):
                     torch.full((L, L), float('-inf'), device=x.device, dtype=q.dtype),
                     diagonal=1
                 )
+                # ⚡ FIX (train/inference mismatch): Anchor Attention is a LOCAL
+                # window of w tokens plus the anchors. This teacher-forced path
+                # keyed over the WHOLE chunk (all L previous tokens), so training
+                # gave the model hundreds of past tokens while decode only ever
+                # exposes the last `window_size` (the sliding cache). Mask keys
+                # older than the window so parallel == sequential: key j is
+                # visible to query i only while i - j < window_size.
+                alibi_attn_mask[:, :, :, anchor_count:] += torch.where(
+                    rel_dist >= self.window_size,
+                    torch.full_like(rel_dist, float('-inf')),
+                    torch.zeros_like(rel_dist),
+                ).unsqueeze(0).unsqueeze(0)
             else:
                 # Single-token decode (L == 1, causal_mask=False): the window
                 # cache is a sliding buffer whose LAST slot is the newest
@@ -475,8 +497,31 @@ class AnchorAttention(nn.Module):
                 alibi_attn_mask = torch.zeros(1, self.n_heads, 1, total_kv_len, device=x.device, dtype=q.dtype)
                 if ws_len > 0:
                     if ws_len <= self.window_size:
+                        # ⚡ FIX: the NEWEST key is always the LAST slot, so a
+                        # partial window (parallel prefill with L < window_size)
+                        # must take the LAST ws_len biases. Taking the first
+                        # ws_len gave the current token the distance of the
+                        # oldest slot, so a 1-token prefill scored very
+                        # differently from the token-by-token path.
                         alibi_attn_mask[:, :, :, anchor_count:] = \
-                            self.alibi_bias_full.to(device=x.device, dtype=q.dtype)[:, :, :, :ws_len]
+                            self.alibi_bias_full.to(device=x.device, dtype=q.dtype)[:, :, :, -ws_len:]
+                        # ⚡ FIX (empty window slots): a fresh cache is zeros and
+                        # fills from the END. ALiBi alone does NOT hide those
+                        # rows — the smallest slope (2^-8) barely decays, so 47
+                        # zero V rows soaked up nearly all attention weight and
+                        # the first ~window_size tokens of every reply were
+                        # computed from near-zero context. Mask unfilled slots
+                        # (zero K rows) outright; the teacher-forced path never
+                        # had them, so parallel and decode finally agree.
+                        # Per-SLOT mask (batched decode keeps every item's cache
+                        # at the same fill level, and the bias is shared anyway).
+                        empty = (window_k.abs().sum(dim=-1).sum(dim=-1) == 0).any(dim=0)  # [ws_len]
+                        if bool(empty.any()):
+                            alibi_attn_mask[:, :, :, anchor_count:] = alibi_attn_mask[:, :, :, anchor_count:] + torch.where(
+                                empty.view(1, 1, 1, ws_len),
+                                torch.full((1, 1, 1, ws_len), float('-inf'), device=x.device, dtype=q.dtype),
+                                torch.zeros((1, 1, 1, ws_len), device=x.device, dtype=q.dtype),
+                            )
                     else:
                         # Defensive: more window keys than the persistent cache
                         # size (no current caller). Keep the slot→distance

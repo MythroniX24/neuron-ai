@@ -124,9 +124,6 @@ class ContinuumTrainer:
             )
             print("  ✅ Gradient checkpointing enabled for FactorizedEmbedding (-15% VRAM)")
 
-        # ⚡ Phase 7: Dedicated CUDA stream for async data transfer (compute/transfer overlap)
-        self._transfer_stream = torch.cuda.Stream() if device == "cuda" else None
-
         # Flag for notebook display
         self.use_compiled = False
         self.compile_mode = None
@@ -398,17 +395,14 @@ class ContinuumTrainer:
         input_ids = batch["input_ids"][:, win_start:win_end]
         labels = batch["labels"][:, win_start:win_end]
 
-        # ⚡ Phase 7: Async data transfer via dedicated CUDA stream
-        # Transfer overlaps with backward pass of previous step (compute/transfer overlap)
-        if self._transfer_stream is not None:
-            with torch.cuda.stream(self._transfer_stream):
-                input_ids = input_ids.to(self.device, non_blocking=True)
-                labels = labels.to(self.device, non_blocking=True)
-            # Ensure transfer is complete before using data in forward pass
-            torch.cuda.current_stream().wait_stream(self._transfer_stream)
-        else:
-            input_ids = input_ids.to(self.device, non_blocking=True)
-            labels = labels.to(self.device, non_blocking=True)
+        # ⚡ SPEED: crop the curriculum window on the HOST, then copy only the
+        # crop to the GPU. The old order copied the whole padded batch, then
+        # sliced on the GPU, and `_curriculum_window_start` called .item() on a
+        # GPU tensor — a full device sync on every micro-step. Host-side
+        # cropping transfers less data and needs no sync. Same window, same
+        # tokens, same loss.
+        input_ids = input_ids.to(self.device, non_blocking=True)
+        labels = labels.to(self.device, non_blocking=True)
 
         # Zero gradients at START of accumulation
         if accumulation_step == 1:
@@ -439,10 +433,14 @@ class ContinuumTrainer:
             logits = result["logits"]
             ponder_cost = result["ponder_cost"]
 
-            # Shift for next-token prediction
-            # ⚡ Use slice directly (already contiguous in memory)
-            shift_logits = logits[:, :-1, :]
-            shift_labels = labels[:, 1:]
+            # ⚡ FIX (off-by-one targets): ConversationalDataset ALREADY shifts
+            # the targets — it builds input_ids = tokens[:-1] and
+            # labels = tokens[1:]. Shifting a second time here trained the model
+            # to predict token i+2 from position i while inference predicts i+1,
+            # so the Kaggle checkpoint (2026-12-10) had a good teacher-forced
+            # loss but produced garbage free-running text.
+            shift_logits = logits
+            shift_labels = labels
 
             # Compute loss
             losses = self.loss_fn(
@@ -639,9 +637,10 @@ class ContinuumTrainer:
                     result = self.raw_model.forward(input_ids, core_max_loops=1)
                 logits = result["logits"]
 
-                        # ⚡ Slices are already contiguous in memory
-                shift_logits = logits[:, :-1, :]
-                shift_labels = labels[:, 1:]
+                # ⚡ FIX (off-by-one targets): same alignment as _forward_step —
+                # the dataset's labels are already shifted by one token.
+                shift_logits = logits
+                shift_labels = labels
 
                 # ⚡ FIX: CrossEntropyLoss is NaN when every label is -100.
                 # Skip such a batch instead of poisoning val_loss (and

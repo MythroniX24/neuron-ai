@@ -354,6 +354,51 @@ def _glt_scan_einsum_with_state(
     return h, final_state
 
 
+def _glt_scan_einsum_chunked_with_state(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q: torch.Tensor,
+    gamma: torch.Tensor,
+    iota: torch.Tensor,
+    chunk_size: int,
+    initial_state: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact chunked version of the O(L^2) einsum scan (speed + VRAM).
+
+    A linear recurrence can be stopped at any position and resumed from the
+    state reached there, so splitting the sequence into chunks of
+    `chunk_size` and carrying `final_state` from one chunk to the next gives
+    exactly the same values as one long scan. The work drops from
+    O(L^2 * D) to O(L * chunk_size * D): at L=384 and chunk 128 that is 3x
+    less compute and 3x less memory for the dominant [B, L, L, D] tensors.
+    Quality is unchanged — this is the same recurrence, evaluated in pieces.
+
+    Args:
+        k, v, q, gamma, iota: [B, L, D]
+        chunk_size: positions per chunk
+        initial_state: [B, D, D] or None (state at position 0)
+
+    Returns:
+        h: [B, L, D]
+        final_state: [B, D, D]
+    """
+    L = k.shape[1]
+    if chunk_size >= L:
+        return _glt_scan_einsum_with_state(k, v, q, gamma, iota, initial_state)
+
+    state = initial_state
+    outputs = []
+    for start in range(0, L, chunk_size):
+        end = min(start + chunk_size, L)
+        h_c, state = _glt_scan_einsum_with_state(
+            k[:, start:end], v[:, start:end], q[:, start:end],
+            gamma[:, start:end], iota[:, start:end],
+            initial_state=state,
+        )
+        outputs.append(h_c)
+    return torch.cat(outputs, dim=1), state
+
+
 def glt_parallel_forward(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -363,6 +408,7 @@ def glt_parallel_forward(
     r: torch.Tensor,
     W_o_weight: torch.Tensor,
     chunk_size: Optional[int] = None,
+    einsum_chunk: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Full parallel GLT forward pass for training.
@@ -370,10 +416,18 @@ def glt_parallel_forward(
     When chunk_size is set (e.g., 32), uses chunked scan to reduce peak VRAM
     from O(L * D^2) to O(chunk_size * D^2). Trades ~10% speed for ~60% less
     memory — critical for T4 training.
+
+    When einsum_chunk is set, the fast einsum scan runs in chunks instead:
+    same values, less compute AND less memory (see
+    _glt_scan_einsum_chunked_with_state).
     """
     B, L, D = k.shape
 
-    if chunk_size is not None and chunk_size < L:
+    if einsum_chunk is not None and einsum_chunk < L:
+        h, _ = _glt_scan_einsum_chunked_with_state(
+            k, v, q, gamma, iota, chunk_size=einsum_chunk
+        )
+    elif chunk_size is not None and chunk_size < L:
         # Chunked path: reduces peak memory
         h, _ = _compute_chunked_outer_product_and_scan(
             k, v, q, gamma, iota, chunk_size=chunk_size
@@ -399,6 +453,7 @@ def glt_parallel_forward_with_state(
     W_o_weight: torch.Tensor,
     initial_state: Optional[torch.Tensor] = None,
     chunk_size: Optional[int] = None,
+    einsum_chunk: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Parallel GLT forward that ALSO returns the final state.
@@ -406,6 +461,8 @@ def glt_parallel_forward_with_state(
     Args:
         initial_state: If provided, scan starts from this state [B, D, D]
         chunk_size: If set, use chunked scan to reduce VRAM
+        einsum_chunk: If set, run the fast einsum scan in chunks of this
+            length — same values, less compute and less memory at long L
 
     Returns:
         outputs: [B, L, d_model]
@@ -413,7 +470,12 @@ def glt_parallel_forward_with_state(
     """
     B, L, D = k.shape
 
-    if chunk_size is not None and chunk_size < L:
+    if einsum_chunk is not None and einsum_chunk < L:
+        h, final_state = _glt_scan_einsum_chunked_with_state(
+            k, v, q, gamma, iota, chunk_size=einsum_chunk,
+            initial_state=initial_state,
+        )
+    elif chunk_size is not None and chunk_size < L:
         h, final_state = _compute_chunked_outer_product_and_scan(
             k, v, q, gamma, iota, chunk_size=chunk_size,
             initial_state=initial_state,

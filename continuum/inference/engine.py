@@ -434,7 +434,8 @@ class ContinuumSpeculativeDecoder:
         result = target_fwd(
             prompt_tensor,
             self.target_engine.glt_states,
-            self.target_engine.window_caches
+            self.target_engine.window_caches,
+            core_max_loops=self.target_engine.core_max_loops,
         )
         self.target_engine.glt_states = result["glt_states"]
         self.target_engine.window_caches = result["window_caches"]
@@ -443,7 +444,8 @@ class ContinuumSpeculativeDecoder:
         draft_result = draft_fwd(
             prompt_tensor,
             self.draft_engine.glt_states,
-            self.draft_engine.window_caches
+            self.draft_engine.window_caches,
+            core_max_loops=self.draft_engine.core_max_loops,
         )
         self.draft_engine.glt_states = draft_result["glt_states"]
         self.draft_engine.window_caches = draft_result["window_caches"]
@@ -582,7 +584,8 @@ class ContinuumSpeculativeDecoder:
             self._draft_next_logits = None
         elif generated_tokens.numel() > 0:
             last_token = generated_tokens[-1:].unsqueeze(0)  # [1, 1]
-            result = draft_fwd(last_token, draft_glt, draft_win)
+            result = draft_fwd(last_token, draft_glt, draft_win,
+                               core_max_loops=self.draft_engine.core_max_loops)
             draft_glt = result["glt_states"]
             draft_win = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
@@ -618,7 +621,8 @@ class ContinuumSpeculativeDecoder:
 
             # ⚡ In-place: reuse single token tensor (no torch.tensor creation)
             token_tensor[0, 0] = token_id
-            result = draft_fwd(token_tensor, draft_glt, draft_win)
+            result = draft_fwd(token_tensor, draft_glt, draft_win,
+                               core_max_loops=self.draft_engine.core_max_loops)
             draft_glt = result["glt_states"]
             draft_win = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
@@ -665,7 +669,8 @@ class ContinuumSpeculativeDecoder:
         draft_tensor = torch.tensor([draft_tokens], device=self.device)
 
         # Target forward on ALL draft tokens at once
-        result = target_fwd(draft_tensor, target_glt_states, target_window_caches)
+        result = target_fwd(draft_tensor, target_glt_states, target_window_caches,
+                            core_max_loops=self.target_engine.core_max_loops)
         batch_logits = result["logits"]  # [1, K, vocab_size]
         batch_glt = result["glt_states"]
         batch_win = result["window_caches"]
@@ -700,7 +705,8 @@ class ContinuumSpeculativeDecoder:
 
         # Partial acceptance — re-run target on accepted tokens only
         accepted_tensor = torch.tensor([accepted_tokens], device=self.device)
-        result = target_fwd(accepted_tensor, saved_glt, saved_win)
+        result = target_fwd(accepted_tensor, saved_glt, saved_win,
+                            core_max_loops=self.target_engine.core_max_loops)
         final_glt = result["glt_states"]
         final_win = result["window_caches"]
 
@@ -724,6 +730,26 @@ class ContinuumSpeculativeDecoder:
 # INT8 helper (module-level so checkpoints/UI can rebuild a quantized
 # skeleton before load_state_dict)
 # ============================================================================
+
+def clear_runtime_caches(model) -> None:
+    """Drop per-forward tensors that block deepcopy / export.
+
+    AnchorAttention keeps `_fused_kv_weight` (and friends) as plain attributes
+    that carry an autograd graph. `copy.deepcopy(model)` then fails with
+    "Only Tensors created explicitly by the user support deepcopy" — which is
+    why the Kaggle INT8/phone export was silently skipped after training.
+    Call this before copying, saving or re-quantizing a model.
+    """
+    for module in model.modules():
+        for attr in ("_fused_kv_weight", "_fused_kv_quant_cache",
+                     "_cached_static_k", "_cached_static_v", "_last_gates",
+                     "_weight_fp_cached"):
+            if hasattr(module, attr):
+                try:
+                    setattr(module, attr, None)
+                except Exception:
+                    pass
+
 
 def apply_int8_quantization(model) -> None:
     """Replace large nn.Linear layers with QuantizedLinear (in place).
@@ -804,6 +830,12 @@ class ContinuumInference:
         # full-ADL steps (ContinuumTrainer(adl_train_every=...)) — otherwise
         # the untrained halting head just burns extra loops per token.
         self.use_adl = use_adl
+        # ⚡ FIX: the decode step must use the SAME core depth as training.
+        # _generate_text/_stream_generate called model.forward() without this
+        # argument, so decode silently ran the full ADL stack (n_max_loops=3)
+        # with an untrained halting head, while training (and the parallel
+        # prefill) ran ONE core pass. That mismatch alone makes replies drift.
+        self.core_max_loops = None if use_adl else 1
 
         # ⚡ Precompute token-id stop sequences for the chat markers.
         self._stop_sequences: List[List[int]] = []
@@ -1032,13 +1064,14 @@ class ContinuumInference:
 
         if use_parallel_prefill and is_first_turn:
             # First turn: forward_parallel is safe (fresh state = correct)
-            result = self.model.forward_parallel(prompt_tensor, core_max_loops=1)
+            result = self.model.forward_parallel(prompt_tensor, core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
         else:
             # Multi-turn or short prompt: sequential forward preserves conversation state
-            result = forward_fn(prompt_tensor, self.glt_states, self.window_caches)
+            result = forward_fn(prompt_tensor, self.glt_states, self.window_caches,
+                                core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
@@ -1084,7 +1117,8 @@ class ContinuumInference:
                 break
 
             # Forward next single token through compiled model
-            result = forward_fn(next_token_tensor, self.glt_states, self.window_caches)
+            result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
+                                core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
@@ -1133,12 +1167,13 @@ class ContinuumInference:
         is_first_turn = len(self.conversation_tokens) == len(prompt_ids)
 
         if has_parallel and is_first_turn and len(prompt_ids) > 4:
-            result = self.model.forward_parallel(prompt_tensor, core_max_loops=1)
+            result = self.model.forward_parallel(prompt_tensor, core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
         else:
-            result = forward_fn(prompt_tensor, self.glt_states, self.window_caches)
+            result = forward_fn(prompt_tensor, self.glt_states, self.window_caches,
+                                core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]
@@ -1180,7 +1215,9 @@ class ContinuumInference:
             if token_id_val == eos_id:
                 break
 
-            result = forward_fn(next_token_tensor, self.glt_states, self.window_caches)
+            result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
+                                core_max_loops=self.core_max_loops)
+
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]

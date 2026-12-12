@@ -249,6 +249,11 @@ class ContinuumModel(nn.Module):
         # shape inside _run_stage_parallel when the retained scan graph would
         # crowd the GPU; tests force it directly. Default off = unchanged path.
         self._ckpt_scan = False
+        # ⚡ SPEED: chunk length for the exact einsum GLT scan in training.
+        # The scan keeps [B, C, C, D] intermediates instead of [B, L, L, D],
+        # so 128 costs 3x less compute and VRAM at seq 384. The recurrence is
+        # linear, so passing the state from chunk to chunk is exact.
+        self._glt_einsum_chunk = 128
 
         # Stage 1: Perception (anchor_interval=3)
         self.perception_blocks = nn.ModuleList()
@@ -380,9 +385,14 @@ class ContinuumModel(nn.Module):
                 state_idx += 1
             else:
                 wk, wv = window_caches[window_idx]
-                x, block_input = block.forward_anchor(x, wk, wv, pmb_readouts)
-                # Window cache must store K/V from the BLOCK INPUT (pre-mixer representation)
-                wk, wv = block.mixer.update_window_cache(block_input, wk, wv)
+                # ⚡ FIX (train/inference mismatch): slide the window FIRST so the
+                # current token sees ITSELF plus the previous w-1 tokens. Before,
+                # the cache was updated AFTER attention, so decode attended only
+                # to past tokens while teacher-forced training (parallel path)
+                # allowed self-attention — the model was trained and run on two
+                # different attention patterns.
+                wk, wv = block.mixer.update_window_cache(x, wk, wv)
+                x, _ = block.forward_anchor(x, wk, wv, pmb_readouts)
                 window_caches[window_idx] = (wk, wv)
                 window_idx += 1
                 state_idx += 1  # ⚡ anchor blocks still occupy a glt_states slot (None)
@@ -437,8 +447,10 @@ class ContinuumModel(nn.Module):
                     state_idx += 1
                 else:
                     wk, wv = window_caches[window_idx]
-                    x, block_input = block.forward_anchor(x, wk, wv, pmb_readouts)
-                    wk, wv = block.mixer.update_window_cache(block_input, wk, wv)
+                    # Slide first: match the parallel (training) path, where the
+                    # current token is part of its own attention window.
+                    wk, wv = block.mixer.update_window_cache(x, wk, wv)
+                    x, _ = block.forward_anchor(x, wk, wv, pmb_readouts)
                     window_caches[window_idx] = (wk, wv)
                     window_idx += 1
                     state_idx += 1  # ⚡ anchor blocks still occupy a glt_states slot (None)
@@ -598,8 +610,10 @@ class ContinuumModel(nn.Module):
                 state_idx += 1
             else:
                 wk, wv = window_caches[window_idx]
-                x, block_input = block.forward_anchor(x, wk, wv, pmb_readouts)
-                wk, wv = block.mixer.update_window_cache(block_input, wk, wv)
+                # Slide first (see _run_stage_perception) so decode's causal
+                # pattern matches teacher-forced training exactly.
+                wk, wv = block.mixer.update_window_cache(x, wk, wv)
+                x, _ = block.forward_anchor(x, wk, wv, pmb_readouts)
                 window_caches[window_idx] = (wk, wv)
                 window_idx += 1
                 state_idx += 1  # ⚡ anchor blocks still occupy a glt_states slot (None)
@@ -653,7 +667,13 @@ class ContinuumModel(nn.Module):
 
         o, final_state = glt_parallel_forward_with_state(
             k, v, q, gamma, iota, r_gate, mixer.W_o.weight,
-            chunk_size=None,  # full scan - checkpointing bounds memory instead
+            chunk_size=None,
+            # ⚡ SPEED: the exact einsum scan runs in 128-token chunks. The
+            # recurrence is linear, so carrying the final state from chunk to
+            # chunk gives the same values as one long scan, while the
+            # [B, L, L, D] intermediates shrink 3x at seq 384. That cuts the
+            # scan's compute 3x and its VRAM 3x — no quality change.
+            einsum_chunk=self._glt_einsum_chunk,
         )  # o: [B, L, d_model], final_state: [B, D, D]
         return o, final_state
 
@@ -704,7 +724,12 @@ class ContinuumModel(nn.Module):
                 # readout tensors per layer — far smaller than the old
                 # [B,L,D,D] scan graph. Checkpointing is now only a safety
                 # net for extreme shapes.
-                _est_bytes = (3.0 * B * L * L * D
+                # ⚡ SPEED: the scan runs in chunks (self._glt_einsum_chunk),
+                # so the retained tensors are [B, C, C, D], not [B, L, L, D].
+                # At seq 384 that is 3x less live memory, which also means the
+                # checkpoint branch below almost never fires (no recompute).
+                _chunk = min(L, max(1, self._glt_einsum_chunk))
+                _est_bytes = (3.0 * B * _chunk * _chunk * D
                               * (2 if x_norm.dtype == torch.float16 else 4)
                               * self.config.glt_layers)
                 _use_ckpt = bool(
@@ -1115,7 +1140,9 @@ class ContinuumModel(nn.Module):
             prefix_embeddings = torch.cat([vision_tokens, text_embeddings], dim=1)  # [1, N+L, d_model]
 
             # 4. Run forward on the full prefix to get initial state + logits
-            result = self._forward_from_embeddings(prefix_embeddings, core_max_loops=None)
+            # ⚡ FIX: generate at the SAME core depth training uses (1 loop).
+            # None here ran the untrained ADL loop stack during multimodal chat.
+            result = self._forward_from_embeddings(prefix_embeddings, core_max_loops=1)
             glt_states = result["glt_states"]
             window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]  # Last position logits
@@ -1152,8 +1179,10 @@ class ContinuumModel(nn.Module):
                 if next_token[0, 0].item() == self.config.eos_token_id:
                     break
 
-                # Forward the new token through the sequential path
-                result = self.forward(next_token, glt_states, window_caches)
+                # Forward the new token through the sequential path.
+                # ⚡ core_max_loops=1: match the training core depth.
+                result = self.forward(next_token, glt_states, window_caches,
+                                      core_max_loops=1)
                 glt_states = result["glt_states"]
                 window_caches = result["window_caches"]
                 next_logits = result["logits"][:, -1, :]
@@ -1244,7 +1273,8 @@ class ContinuumModel(nn.Module):
                     break
 
                 # Forward the new token
-                result = self.forward(next_token, glt_states, window_caches)
+                result = self.forward(next_token, glt_states, window_caches,
+                                      core_max_loops=1)
                 glt_states = result["glt_states"]
                 window_caches = result["window_caches"]
                 next_logits = result["logits"][:, -1, :]

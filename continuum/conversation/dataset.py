@@ -41,15 +41,44 @@ def get_openassistant_data(split: str = "train", max_samples: Optional[int] = No
 
 
 def get_dolly_data(max_samples: Optional[int] = None) -> List[Dict]:
+    """Download Databricks Dolly 15K (15K human-written instruction pairs).
+
+    Adds open-domain Q&A, summarization, classification and closed-book QA to
+    the Alpaca data mix — Alpaca alone is heavy on short encyclopedic answers.
+    Returns an empty list if unavailable; the caller keeps the other datasets.
     """
-    DISABLED - Same HuggingFace CDN infrastructure issue as OpenAssistant.
-    
-    Dolly uses the same broken Xet CDN that generates invalid signed URLs.
-    Returns empty list. Use Alpaca (52K) or custom JSONL data instead.
-    """
-    print("  ⚠️ Dolly is DISABLED - same HuggingFace CDN infrastructure issue")
-    print("  ✅ Use Alpaca (52K instructions) or dataset.load_from_jsonl() instead.")
-    return []
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        raise ImportError("pip install datasets to download conversational datasets")
+
+    print("Loading Databricks Dolly 15K...")
+    try:
+        ds = load_dataset("databricks/databricks-dolly-15k", split="train")
+    except Exception as e:
+        print(f"  ⚠️ Dolly download failed ({type(e).__name__}). Skipping.")
+        return []
+
+    conversations = []
+    for item in ds:
+        instruction = (item.get("instruction") or "").strip()
+        response = (item.get("response") or "").strip()
+        context = (item.get("context") or "").strip()
+        if not instruction or not response:
+            continue
+        user_msg = f"{instruction}\n\n{context}" if context else instruction
+        conversations.append({
+            "conversation": [
+                {"role": "user", "content": user_msg},
+                {"role": "assistant", "content": response},
+            ]
+        })
+
+    if max_samples:
+        conversations = conversations[:max_samples]
+
+    print(f"  Loaded {len(conversations)} conversations")
+    return conversations
 
 
 def get_alpaca_data(max_samples: Optional[int] = None) -> List[Dict]:
@@ -272,7 +301,19 @@ class ConversationalDataset:
                 if end == len(tokens):
                     break
 
-        return chunks
+        # ⚡ FIX (data quality): drop samples the loss cannot learn from.
+        # A chunk that starts mid-answer carries no <|assistant|> marker, so
+        # masking sets every label to -100: the model runs a forward pass,
+        # computes NaN CE and the whole step is thrown away (or, worse, the
+        # sample looks valid but supervises nothing). Very short answers are
+        # also dropped — 4 supervised tokens is enough for a real reply.
+        MIN_SUPERVISED = 4
+        kept = []
+        for input_ids, labels in chunks:
+            n_sup = sum(1 for v in labels if v != -100)
+            if n_sup >= MIN_SUPERVISED:
+                kept.append((input_ids, labels))
+        return kept
 
     def _mask_non_assistant_tokens(self, labels: List[int], tokens: List[int]) -> List[int]:
         """
@@ -380,7 +421,7 @@ class ConversationalDataset:
     def load_from_hub(
         self,
         include_oasst1: bool = False,
-        include_dolly: bool = False,
+        include_dolly: bool = True,
         include_alpaca: bool = True,
         include_tulu: bool = False,
         max_samples: Optional[int] = None,
