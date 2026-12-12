@@ -174,9 +174,15 @@ class ContinuumTrainer:
         self.n_gpus = self.world_size
         # Raw module reference — every attribute call goes through this.
         self.raw_model = _base_model
-        if use_multi_gpu and device == "cuda" and torch.cuda.device_count() > 1:
-            print(f"  ℹ️  {torch.cuda.device_count()} GPUs visible; training uses GPU 0 "
-                  "only (DataParallel cannot split forward_parallel)")
+        # ⚡ FIX (wrong message): this line also printed inside a DDP run, so the
+        # log said "training uses GPU 0 only" while rank 1 was already training
+        # on cuda:1. Report the truth for the process type we are in.
+        if self.is_ddp:
+            print(f"  ✅ DDP: {self.world_size} GPU processes; this rank is "
+                  f"{self.rank} on {device}")
+        elif use_multi_gpu and device == "cuda" and torch.cuda.device_count() > 1:
+            print(f"  ℹ️  {torch.cuda.device_count()} GPUs visible; this run uses GPU 0 "
+                  "only (start with the DDP launcher to use both)")
 
         # ⚡ Phase 15: Param Groups — no weight decay on biases, norms, and embeddings.
         # This is standard practice in GPT-3, Llama, etc.:
