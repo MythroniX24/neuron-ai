@@ -248,9 +248,10 @@ class ConversationManager:
                 self.conversation = Conversation.from_dict(state["conversation"])
             
             if "model_state" in state and state["model_state"]:
-                # Load model states
-                self.engine.resume_conversation(path)
-            
+                # The saved file is a wrapper (conversation + model_state +
+                # config), not the engine's flat state — load through the dict
+                # path. resume_conversation() expects the flat engine format.
+                self.engine.load_state_dict(state["model_state"])            
             if "config" in state:
                 self.temperature = state["config"].get("temperature", self.temperature)
                 self.top_k = state["config"].get("top_k", self.top_k)
