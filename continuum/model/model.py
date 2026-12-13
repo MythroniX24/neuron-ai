@@ -834,6 +834,7 @@ class ContinuumModel(nn.Module):
         glt_states: Optional[List[Optional[torch.Tensor]]] = None,
         window_caches: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         core_max_loops: Optional[int] = None,
+        pmb_readouts: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Full forward pass for one or more tokens.
@@ -863,7 +864,8 @@ class ContinuumModel(nn.Module):
         if (getattr(self, "_train_parallel", False) and self.training
                 and glt_states is None and window_caches is None
                 and token_ids.dim() == 2):
-            return self.forward_parallel(token_ids, core_max_loops=core_max_loops)
+            return self.forward_parallel(token_ids, core_max_loops=core_max_loops,
+                                        pmb_readouts=pmb_readouts)
 
         B, seq_len = token_ids.shape
         device = token_ids.device
@@ -888,8 +890,12 @@ class ContinuumModel(nn.Module):
             if block.is_anchor:
                 block.mixer.refresh_static_cache()
 
-        # Fetch PMB readouts once per forward pass
-        pmb_readouts = self._get_pmb_readouts(x)
+        # Fetch PMB readouts once per forward pass. Allow callers (e.g.
+        # incremental generation) to reuse readouts computed on an earlier
+        # chunk so the attention anchors stay identical to the training path,
+        # which computes them once from the first token of the sequence.
+        if pmb_readouts is None:
+            pmb_readouts = self._get_pmb_readouts(x)
 
         total_loops = 0
         total_ponder = torch.tensor(0.0, device=device)
@@ -933,13 +939,16 @@ class ContinuumModel(nn.Module):
             "window_caches": window_caches,
             "n_loops": avg_loops,
             "ponder_cost": total_ponder / max(seq_len, 1),
+            "pmb_readouts": pmb_readouts,
         }
 
     def forward_parallel(
         self,
         token_ids: torch.Tensor,
         core_max_loops: Optional[int] = None,
+        pmb_readouts: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
+        """Parallel forward pass (see _forward_from_embeddings)."""
         """
         Phase 2: Parallel forward — Perception & Output batched, Core per-token.
         
@@ -958,13 +967,15 @@ class ContinuumModel(nn.Module):
         """
         # Embed tokens, then delegate to shared embeddings→logits pipeline
         embeddings = self.embedding.embed(token_ids)
-        return self._forward_from_embeddings(embeddings, core_max_loops=core_max_loops)
+        return self._forward_from_embeddings(embeddings, core_max_loops=core_max_loops,
+                                            pmb_readouts=pmb_readouts)
 
 
     def _forward_from_embeddings(
         self,
         embeddings: torch.Tensor,
         core_max_loops: Optional[int] = None,
+        pmb_readouts: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Internal: Run stages starting from pre-computed embeddings.
@@ -991,8 +1002,9 @@ class ContinuumModel(nn.Module):
             if block.is_anchor:
                 block.mixer.refresh_static_cache()
 
-        # Get PMB readouts
-        pmb_readouts = self._get_pmb_readouts(embeddings)
+        # Get PMB readouts (reuse caller-provided ones for incremental passes)
+        if pmb_readouts is None:
+            pmb_readouts = self._get_pmb_readouts(embeddings)
 
         # === STAGE 1: Parallel Perception ===
         x, glt_states, window_caches = self._run_stage_parallel(
@@ -1066,6 +1078,7 @@ class ContinuumModel(nn.Module):
             "window_caches": window_caches,
             "n_loops": avg_loops,
             "ponder_cost": total_ponder / max(seq_len, 1),
+            "pmb_readouts": pmb_readouts,
         }
 
     def forward_multimodal(
@@ -1158,6 +1171,7 @@ class ContinuumModel(nn.Module):
             result = self._forward_from_embeddings(prefix_embeddings, core_max_loops=1)
             glt_states = result["glt_states"]
             window_caches = result["window_caches"]
+            pmb_readouts = result.get("pmb_readouts")
             next_logits = result["logits"][:, -1, :]  # Last position logits
 
             # Track generated tokens
@@ -1195,7 +1209,7 @@ class ContinuumModel(nn.Module):
                 # Forward the new token through the sequential path.
                 # ⚡ core_max_loops=1: match the training core depth.
                 result = self.forward(next_token, glt_states, window_caches,
-                                      core_max_loops=1)
+                                      core_max_loops=1, pmb_readouts=pmb_readouts)
                 glt_states = result["glt_states"]
                 window_caches = result["window_caches"]
                 next_logits = result["logits"][:, -1, :]
@@ -1254,6 +1268,7 @@ class ContinuumModel(nn.Module):
                                   core_max_loops=1)
             glt_states = result["glt_states"]
             window_caches = result["window_caches"]
+            pmb_readouts = result.get("pmb_readouts")
             next_logits = result["logits"][:, -1, :]  # Last position logits
 
             # Generate new tokens
@@ -1293,7 +1308,7 @@ class ContinuumModel(nn.Module):
 
                 # Forward the new token
                 result = self.forward(next_token, glt_states, window_caches,
-                                      core_max_loops=1)
+                                      core_max_loops=1, pmb_readouts=pmb_readouts)
                 glt_states = result["glt_states"]
                 window_caches = result["window_caches"]
                 next_logits = result["logits"][:, -1, :]
