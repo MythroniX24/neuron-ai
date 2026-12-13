@@ -1212,6 +1212,7 @@ class ContinuumModel(nn.Module):
                                       core_max_loops=1, pmb_readouts=pmb_readouts)
                 glt_states = result["glt_states"]
                 window_caches = result["window_caches"]
+                pmb_readouts = result.get("pmb_readouts", pmb_readouts)
                 next_logits = result["logits"][:, -1, :]
                 loop_counts.append(result["n_loops"])
 
@@ -1311,6 +1312,7 @@ class ContinuumModel(nn.Module):
                                       core_max_loops=1, pmb_readouts=pmb_readouts)
                 glt_states = result["glt_states"]
                 window_caches = result["window_caches"]
+                pmb_readouts = result.get("pmb_readouts", pmb_readouts)
                 next_logits = result["logits"][:, -1, :]
                 loop_counts.append(result["n_loops"])
 
