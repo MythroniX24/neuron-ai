@@ -1000,6 +1000,10 @@ class ContinuumInference:
             return "No active conversation."
         state_dict = self.model.serialize_state(self.glt_states, self.window_caches)
         state_dict["conversation_tokens"] = self.conversation_tokens
+        if self.pmb_readouts is not None:
+            state_dict["pmb_readouts"] = self.pmb_readouts.detach().cpu().clone()
+        else:
+            state_dict["pmb_readouts"] = None
         if state_path:
             with open(state_path, "wb") as f:
                 torch.save(state_dict, f)
@@ -1151,8 +1155,11 @@ class ContinuumInference:
             next_logits = result["logits"][:, -1, :]
 
         # Decode only the generated tokens, cut at the earliest chat marker so
-        # the marker text itself never reaches the caller.
+        # the marker text itself never reaches the caller. Drop a trailing EOS
+        # token too: it is a control token, not part of the reply.
         tokens_to_decode = generated_buf[:actual_count].tolist()
+        if tokens_to_decode and tokens_to_decode[-1] == eos_id:
+            tokens_to_decode = tokens_to_decode[:-1]
         return self._truncate_at_marker(self.tokenizer.decode(tokens_to_decode))
 
     @torch.inference_mode()
@@ -1236,14 +1243,14 @@ class ContinuumInference:
             # ⚡ FIX: chat-marker stop detection BEFORE yielding — the marker
             # tokens themselves (e.g. '<|end|>') must never reach the client
             # (the non-stream path truncates them via _truncate_at_marker).
+            # Do not yield control tokens (EOS or chat markers) to the client.
+            if token_id_val == eos_id:
+                break
             if self._hit_stop_sequence(self.conversation_tokens):
                 break
 
             # Yield token text (user sees every token)
             yield self.tokenizer.decode([int(token_id_val)])
-
-            if token_id_val == eos_id:
-                break
 
             result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
                                 core_max_loops=self.core_max_loops,
