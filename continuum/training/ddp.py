@@ -300,7 +300,6 @@ def _train_rank(rank, world_size, cfg, device, backend):
         # answered with garbage, and the log gave no way to see it.
         try:
             from continuum.conversation.template import Conversation
-            from continuum.tokenizer.bpe import ContinuumTokenizer
             chatbot = ContinuumTokenizer.load(cfg["tokenizer"])
             gen_model = trainer.raw_model
             gen_model.eval()
