@@ -31,6 +31,8 @@ _SYSTEM_PROMPT = (
 _inference_engine = None
 _tokenizer = None
 _model_loaded = False
+# Guards lazy model loading against concurrent requests.
+_model_load_lock = threading.Lock()
 
 # ⚡ FIX: the engine holds ONE mutable conversation state (glt_states, tokens).
 # Two concurrent requests interleave their forwards and corrupt each other's
@@ -145,62 +147,65 @@ def get_model():
         return None, None
 
     if not _model_loaded:
-        try:
-            import torch
-            from continuum.model.model import create_continuum_nano, ContinuumModel
-            from continuum.inference.engine import ContinuumInference
+        with _model_load_lock:
+            if _model_loaded:
+                return _inference_engine, _tokenizer
+            try:
+                import torch
+                from continuum.model.model import create_continuum_nano, ContinuumModel
+                from continuum.inference.engine import ContinuumInference
 
-            ckpt_path = _find_checkpoint()
-            if ckpt_path:
-                print(f"Loading checkpoint: {ckpt_path}")
-                checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-                config = checkpoint["config"]
-                state_dict = checkpoint.get("model_state_dict", checkpoint)
+                ckpt_path = _find_checkpoint()
+                if ckpt_path:
+                    print(f"Loading checkpoint: {ckpt_path}")
+                    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                    config = checkpoint["config"]
+                    state_dict = checkpoint.get("model_state_dict", checkpoint)
 
-                # INT8 runtime exports hold QuantizedLinear buffer keys — they only
-                # load into an already-quantized model skeleton, so reject them here.
-                if any(k.endswith("weight_int8") for k in state_dict.keys()):
-                    print("⚠️ INT8 runtime export detected — cannot load into a plain "
-                          "model. Export FP32 checkpoints for serving. Using untrained model.")
-                    model = create_continuum_nano()
+                    # INT8 runtime exports hold QuantizedLinear buffer keys — they only
+                    # load into an already-quantized model skeleton, so reject them here.
+                    if any(k.endswith("weight_int8") for k in state_dict.keys()):
+                        print("⚠️ INT8 runtime export detected — cannot load into a plain "
+                              "model. Export FP32 checkpoints for serving. Using untrained model.")
+                        model = create_continuum_nano()
+                    else:
+                        model = ContinuumModel(config)
+                        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+                        if missing:
+                            print(f"⚠️ {len(missing)} missing keys (e.g. {missing[0]})")
+                        if unexpected:
+                            print(f"⚠️ {len(unexpected)} unexpected keys (e.g. {unexpected[0]})")
                 else:
-                    model = ContinuumModel(config)
-                    missing, unexpected = model.load_state_dict(state_dict, strict=False)
-                    if missing:
-                        print(f"⚠️ {len(missing)} missing keys (e.g. {missing[0]})")
-                    if unexpected:
-                        print(f"⚠️ {len(unexpected)} unexpected keys (e.g. {unexpected[0]})")
-            else:
-                print("No checkpoint found — creating untrained Continuum-Nano.")
-                model = create_continuum_nano()
+                    print("No checkpoint found — creating untrained Continuum-Nano.")
+                    model = create_continuum_nano()
 
-            tokenizer = _find_tokenizer(model.config.vocab_size)
-            if tokenizer.vocab_size_actual != model.config.vocab_size:
-                print(f"⚠️ Tokenizer vocab ({tokenizer.vocab_size_actual}) != model vocab "
-                      f"({model.config.vocab_size}) — generation will still run "
-                      f"(token IDs are a safe subset), but quality may suffer.")
+                tokenizer = _find_tokenizer(model.config.vocab_size)
+                if tokenizer.vocab_size_actual != model.config.vocab_size:
+                    print(f"⚠️ Tokenizer vocab ({tokenizer.vocab_size_actual}) != model vocab "
+                          f"({model.config.vocab_size}) — generation will still run "
+                          f"(token IDs are a safe subset), but quality may suffer.")
 
-            engine = ContinuumInference(
-                model=model,
-                tokenizer=tokenizer,
-                device="cpu",
-                quantize=os.environ.get("NEURON_QUANTIZE", "0") == "1",
-                use_compile=False,  # keeps server startup fast and robust
-            )
-            engine.start_conversation()
+                engine = ContinuumInference(
+                    model=model,
+                    tokenizer=tokenizer,
+                    device="cpu",
+                    quantize=os.environ.get("NEURON_QUANTIZE", "0") == "1",
+                    use_compile=False,  # keeps server startup fast and robust
+                )
+                engine.start_conversation()
 
-            _inference_engine = engine
-            _tokenizer = tokenizer
-            _model_loaded = True
+                _inference_engine = engine
+                _tokenizer = tokenizer
+                _model_loaded = True
 
-            stats = engine.get_stats()
-            print(f"Model loaded: {stats['model_params']:,} params, "
-                  f"{stats['model_size_mb']:.1f} MB")
+                stats = engine.get_stats()
+                print(f"Model loaded: {stats['model_params']:,} params, "
+                      f"{stats['model_size_mb']:.1f} MB")
 
-        except Exception as e:
-            print(f"Model loading failed: {e}")
-            print("Running in demo mode (random responses).")
-            _model_loaded = True  # Prevent retry
+            except Exception as e:
+                print(f"Model loading failed: {e}")
+                print("Running in demo mode (random responses).")
+                _model_loaded = True  # Prevent retry
 
     return _inference_engine, _tokenizer
 
