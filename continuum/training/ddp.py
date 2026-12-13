@@ -64,7 +64,7 @@ TIERS = {
 DEFAULTS = {
     "tier": "max",
     "vocab_size": 3834,
-    "epochs": 3,
+    "epochs": 8,
     "batch_size": 16,
     "grad_accum": 4,
     # ⚡ QUALITY: the old 64→128 curriculum cut most answers. Dolly+Alpaca
@@ -398,7 +398,7 @@ def main():
     p.add_argument("--dataset-cache", required=True)
     p.add_argument("--jsonl", help="Build the cache from this JSONL if missing")
     p.add_argument("--checkpoint-dir", default="checkpoints")
-    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--epochs", type=int, default=8)
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--seq-len-start", type=int, default=64)
