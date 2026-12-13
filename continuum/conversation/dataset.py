@@ -359,15 +359,20 @@ class ConversationalDataset:
             if i + len(assistant_ids) <= len(tokens):
                 if tokens[i:i+len(assistant_ids)] == assistant_ids:
                     in_assistant = True
-                    i += len(assistant_ids)
+                    # ⚡ FIX (off-by-one): labels are shifted by one token.
+                    # Supervision for the first assistant content token starts at
+                    # the LAST marker token position (i + m - 1).
+                    i += max(0, len(assistant_ids) - 1)
+                    if i < len(labels):
+                        masked[i] = labels[i]
+                    i += 1
                     continue
 
             if in_assistant:
                 # ⚡ FIX: close the assistant section at the '<|end|>' marker.
-                # Labels THROUGH the end marker stay active (the model must
-                # learn to emit the turn boundary); everything after is masked.
+                # Supervise the remaining (k-1) end-marker labels, then stop.
                 if end_ids and i + len(end_ids) <= len(tokens) and tokens[i:i+len(end_ids)] == end_ids:
-                    for k in range(len(end_ids)):
+                    for k in range(max(0, len(end_ids) - 1)):
                         if i + k < len(labels):
                             masked[i + k] = labels[i + k]
                     i += len(end_ids)

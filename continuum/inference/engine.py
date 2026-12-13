@@ -436,9 +436,11 @@ class ContinuumSpeculativeDecoder:
             self.target_engine.glt_states,
             self.target_engine.window_caches,
             core_max_loops=self.target_engine.core_max_loops,
+            pmb_readouts=self.target_engine.pmb_readouts,
         )
         self.target_engine.glt_states = result["glt_states"]
         self.target_engine.window_caches = result["window_caches"]
+        self.target_engine.pmb_readouts = result.get("pmb_readouts", self.target_engine.pmb_readouts)
 
         # Also prefill draft — capture its last logits for first draft step
         draft_result = draft_fwd(
@@ -446,9 +448,11 @@ class ContinuumSpeculativeDecoder:
             self.draft_engine.glt_states,
             self.draft_engine.window_caches,
             core_max_loops=self.draft_engine.core_max_loops,
+            pmb_readouts=self.draft_engine.pmb_readouts,
         )
         self.draft_engine.glt_states = draft_result["glt_states"]
         self.draft_engine.window_caches = draft_result["window_caches"]
+        self.draft_engine.pmb_readouts = draft_result.get("pmb_readouts", self.draft_engine.pmb_readouts)
         self._draft_next_logits = draft_result["logits"][:, -1, :]  # Store for first draft step!
 
         # Get next logits from target after prefill
@@ -585,9 +589,11 @@ class ContinuumSpeculativeDecoder:
         elif generated_tokens.numel() > 0:
             last_token = generated_tokens[-1:].unsqueeze(0)  # [1, 1]
             result = draft_fwd(last_token, draft_glt, draft_win,
-                               core_max_loops=self.draft_engine.core_max_loops)
+                               core_max_loops=self.draft_engine.core_max_loops,
+                               pmb_readouts=self.draft_engine.pmb_readouts)
             draft_glt = result["glt_states"]
             draft_win = result["window_caches"]
+            self.draft_engine.pmb_readouts = result.get("pmb_readouts", self.draft_engine.pmb_readouts)
             next_logits = result["logits"][:, -1, :]
         else:
             return []
@@ -622,9 +628,11 @@ class ContinuumSpeculativeDecoder:
             # ⚡ In-place: reuse single token tensor (no torch.tensor creation)
             token_tensor[0, 0] = token_id
             result = draft_fwd(token_tensor, draft_glt, draft_win,
-                               core_max_loops=self.draft_engine.core_max_loops)
+                               core_max_loops=self.draft_engine.core_max_loops,
+                               pmb_readouts=self.draft_engine.pmb_readouts)
             draft_glt = result["glt_states"]
             draft_win = result["window_caches"]
+            self.draft_engine.pmb_readouts = result.get("pmb_readouts", self.draft_engine.pmb_readouts)
             next_logits = result["logits"][:, -1, :]
 
         self.draft_engine.glt_states = draft_glt
@@ -670,10 +678,12 @@ class ContinuumSpeculativeDecoder:
 
         # Target forward on ALL draft tokens at once
         result = target_fwd(draft_tensor, target_glt_states, target_window_caches,
-                            core_max_loops=self.target_engine.core_max_loops)
+                            core_max_loops=self.target_engine.core_max_loops,
+                            pmb_readouts=self.target_engine.pmb_readouts)
         batch_logits = result["logits"]  # [1, K, vocab_size]
         batch_glt = result["glt_states"]
         batch_win = result["window_caches"]
+        self.target_engine.pmb_readouts = result.get("pmb_readouts", self.target_engine.pmb_readouts)
 
         accepted_tokens = []
         rejected = False
@@ -706,9 +716,11 @@ class ContinuumSpeculativeDecoder:
         # Partial acceptance — re-run target on accepted tokens only
         accepted_tensor = torch.tensor([accepted_tokens], device=self.device)
         result = target_fwd(accepted_tensor, saved_glt, saved_win,
-                            core_max_loops=self.target_engine.core_max_loops)
+                            core_max_loops=self.target_engine.core_max_loops,
+                            pmb_readouts=self.target_engine.pmb_readouts)
         final_glt = result["glt_states"]
         final_win = result["window_caches"]
+        self.target_engine.pmb_readouts = result.get("pmb_readouts", self.target_engine.pmb_readouts)
 
         return accepted_tokens, (final_glt, final_win)
 
@@ -896,6 +908,7 @@ class ContinuumInference:
         # Conversation state
         self.glt_states = None
         self.window_caches = None
+        self.pmb_readouts = None
         self.conversation_tokens = []
 
     def _apply_quantization(self):
@@ -927,6 +940,7 @@ class ContinuumInference:
             B, self.device, self.dtype
         )
         self.conversation_tokens = []
+        self.pmb_readouts = None
         self.model.pmb.reset()
         return "Conversation started."
 
@@ -976,6 +990,8 @@ class ContinuumInference:
             state_dict, self.device
         )
         self.conversation_tokens = state_dict.get("conversation_tokens", [])
+        pr = state_dict.get("pmb_readouts", None)
+        self.pmb_readouts = pr.to(self.device) if isinstance(pr, torch.Tensor) else None
         return f"Resumed ({len(self.conversation_tokens)} tokens)."
 
     def save_conversation(self, state_path: Optional[str] = None) -> str:
@@ -997,6 +1013,10 @@ class ContinuumInference:
             return None
         state_dict = self.model.serialize_state(self.glt_states, self.window_caches)
         state_dict["conversation_tokens"] = self.conversation_tokens
+        if self.pmb_readouts is not None:
+            state_dict["pmb_readouts"] = self.pmb_readouts.detach().cpu().clone()
+        else:
+            state_dict["pmb_readouts"] = None
         return state_dict
 
     def load_state_dict(self, state_dict: Dict):
@@ -1005,6 +1025,8 @@ class ContinuumInference:
             state_dict, self.device
         )
         self.conversation_tokens = state_dict.get("conversation_tokens", [])
+        pr = state_dict.get("pmb_readouts", None)
+        self.pmb_readouts = pr.to(self.device) if isinstance(pr, torch.Tensor) else None
 
     @torch.inference_mode()
     def _generate_text(
@@ -1067,13 +1089,16 @@ class ContinuumInference:
             result = self.model.forward_parallel(prompt_tensor, core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
+            self.pmb_readouts = result.get("pmb_readouts")
             next_logits = result["logits"][:, -1, :]
         else:
             # Multi-turn or short prompt: sequential forward preserves conversation state
             result = forward_fn(prompt_tensor, self.glt_states, self.window_caches,
-                                core_max_loops=self.core_max_loops)
+                                core_max_loops=self.core_max_loops,
+                                pmb_readouts=self.pmb_readouts)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
+            self.pmb_readouts = result.get("pmb_readouts", self.pmb_readouts)
             next_logits = result["logits"][:, -1, :]
 
         # Pre-allocate token buffer (tensor, not Python list!)
@@ -1118,9 +1143,11 @@ class ContinuumInference:
 
             # Forward next single token through compiled model
             result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
-                                core_max_loops=self.core_max_loops)
+                                core_max_loops=self.core_max_loops,
+                                pmb_readouts=self.pmb_readouts)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
+            self.pmb_readouts = result.get("pmb_readouts", self.pmb_readouts)
             next_logits = result["logits"][:, -1, :]
 
         # Decode only the generated tokens, cut at the earliest chat marker so
@@ -1170,12 +1197,15 @@ class ContinuumInference:
             result = self.model.forward_parallel(prompt_tensor, core_max_loops=self.core_max_loops)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
+            self.pmb_readouts = result.get("pmb_readouts")
             next_logits = result["logits"][:, -1, :]
         else:
             result = forward_fn(prompt_tensor, self.glt_states, self.window_caches,
-                                core_max_loops=self.core_max_loops)
+                                core_max_loops=self.core_max_loops,
+                                pmb_readouts=self.pmb_readouts)
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
+            self.pmb_readouts = result.get("pmb_readouts", self.pmb_readouts)
             next_logits = result["logits"][:, -1, :]
 
         # Pre-allocated buffer (tensor, not Python list)
@@ -1216,10 +1246,12 @@ class ContinuumInference:
                 break
 
             result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
-                                core_max_loops=self.core_max_loops)
+                                core_max_loops=self.core_max_loops,
+                                pmb_readouts=self.pmb_readouts)
 
             self.glt_states = result["glt_states"]
             self.window_caches = result["window_caches"]
+            self.pmb_readouts = result.get("pmb_readouts", self.pmb_readouts)
             next_logits = result["logits"][:, -1, :]
 
     def generate(
