@@ -67,13 +67,11 @@ class ConversationManager:
         self.tokenizer = tokenizer
         self.device = device
         
-        # Default system prompt for Hindi/English mixed conversation
-        self.system_prompt = system_prompt or (
-            "You are Continuum, a helpful AI assistant. "
-            "You can communicate in Hindi, English, or Hinglish as needed. "
-            "You are helpful, harmless, and honest. "
-            "Keep responses concise and accurate."
-        )
+        # ⚡ FIX: use the SAME system prompt the model was trained with.
+        # Training injects DEFAULT_SYSTEM_PROMPT for every conversation, so a
+        # different prompt here is a pure train/inference mismatch.
+        from continuum.conversation.template import DEFAULT_SYSTEM_PROMPT
+        self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         
         self.max_history_turns = max_history_turns
         self.max_context_length = max_context_length
