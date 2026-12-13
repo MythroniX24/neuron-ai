@@ -682,10 +682,16 @@ class ContinuumTrainer:
                 t[0].item(), t[1].item(), t[2].item(), int(t[3].item())
             )
 
+        # ⚡ REPORT: say how many batches the number covers. The old run printed
+        # val_loss from 20 batches without saying so, and a length-sorted
+        # sampler made those the 20 SHORTEST samples of the split — a number
+        # far better than the model's real quality (2.1 vs 6.5 measured on
+        # ordinary samples). The caller now asks for a wide, shuffled sample.
         return {
             "val_loss": total_loss / max(n_batches, 1),
             "val_ppl": math.exp(total_ce / max(n_batches, 1)),
             "val_loops": total_loops / max(n_batches, 1),
+            "val_batches": float(n_batches),
         }
 
     def train(
@@ -834,8 +840,9 @@ class ContinuumTrainer:
             avg_loss = epoch_loss / max(epoch_steps, 1)
             epoch_time = time.time() - epoch_start
 
-            # Validation
-            val_metrics = self.validate(val_loader)
+            # Validation. 40 batches (was 20) over a shuffled loader: enough
+            # samples to mean something, still fast between epochs.
+            val_metrics = self.validate(val_loader, max_batches=40)
             val_loss = val_metrics["val_loss"]
 
             # ⚡ FIX: Actually populate history (was never being appended to!)
@@ -846,6 +853,7 @@ class ContinuumTrainer:
 
             print(f"Epoch {epoch+1}: loss={avg_loss:.4f}, val_loss={val_loss:.4f}, "
                   f"val_ppl={val_metrics['val_ppl']:.1f}, "
+                  f"val_batches={val_metrics.get('val_batches', 0):.0f}, "
                   f"loops={val_metrics['val_loops']:.1f}, "
                   f"time={epoch_time:.0f}s, "
                   f"{self.total_tokens_processed/max(time.time()-self.training_start_time, 1):.0f} tok/s")

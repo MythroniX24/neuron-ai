@@ -812,10 +812,18 @@ class ContinuumModel(nn.Module):
 
 
     def _get_pmb_readouts(self, x: torch.Tensor) -> torch.Tensor:
-        """Fetch PMB readouts using the current hidden state as query."""
+        """Fetch PMB readouts using the current hidden state as query.
+
+        ⚡ FIX (future leak): the query used to be the mean over the WHOLE
+        chunk, so tokens after the current position changed the memory anchors
+        that every earlier position attends to. A change to the last 20 tokens
+        moved the logits at position 5 by 0.74 — training could see the answer
+        it had to predict. The query is now the first (earliest) position, so
+        it only ever holds information the model already had.
+        """
         # Pool if sequence
         if x.dim() == 3:
-            query = x.mean(dim=1)
+            query = x[:, 0, :]
         else:
             query = x
         return self.pmb.read(query)
@@ -1235,9 +1243,15 @@ class ContinuumModel(nn.Module):
             B, str(device), self.embedding.embed_table.weight.dtype
         )
 
-        # Prefill: process the prompt
+        # Prefill: process the prompt.
+        # ⚡ core_max_loops=1: the model is trained with a single core pass
+        # (the parallel training path). The old call passed no value, so the
+        # prompt went through the FULL ADL loop with a halting head that
+        # training never fitted — the reply then started from states the model
+        # was never trained on.
         with torch.no_grad():
-            result = self.forward(prompt_ids, glt_states, window_caches)
+            result = self.forward(prompt_ids, glt_states, window_caches,
+                                  core_max_loops=1)
             glt_states = result["glt_states"]
             window_caches = result["window_caches"]
             next_logits = result["logits"][:, -1, :]  # Last position logits

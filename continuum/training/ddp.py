@@ -213,9 +213,14 @@ def _train_rank(rank, world_size, cfg, device, backend):
     train_sampler = RankBucketBatchSampler(
         [lengths[i] for i in train_idx], range(len(train_idx)), cfg["batch_size"]
     )
+    # ⚡ FIX (misleading val number): shuffle=False made the val loader walk the
+    # length-sorted order, so validate()'s first 20 batches were the 20 SHORTEST
+    # samples of the split. That metric (val_loss 1.71) did not describe the
+    # model at all: the same weights score ~6.5 on ordinary samples. Shuffle so
+    # the measured batches are a random, representative sample.
     val_sampler = RankBucketBatchSampler(
         [lengths[i] for i in val_idx], range(len(val_idx)), cfg["batch_size"],
-        shuffle=False,
+        shuffle=True,
     )
     common = dict(num_workers=cfg["num_workers"], collate_fn=_collate,
                   pin_memory=(backend == "nccl"),
@@ -289,6 +294,31 @@ def _train_rank(rank, world_size, cfg, device, backend):
         }, export)
         size_mb = os.path.getsize(export) / (1024 * 1024)
         print(f"  ✅ Exported {export} ({size_mb:.0f} MB FP32)")
+
+        # ⚡ PROOF: print real replies from the weights we just saved. Before
+        # this, a run could end with a good-looking val_loss and a model that
+        # answered with garbage, and the log gave no way to see it.
+        try:
+            from continuum.conversation.template import Conversation
+            from continuum.tokenizer.bpe import ContinuumTokenizer
+            chatbot = ContinuumTokenizer.load(cfg["tokenizer"])
+            gen_model = trainer.raw_model
+            gen_model.eval()
+            conv = Conversation()
+            for question in ("What is artificial intelligence?",
+                             "Name three colours."):
+                conv.add_user_message(question)
+                prompt = conv.get_prompt(add_generation_prompt=True)
+                ids = torch.tensor([chatbot.encode_with_special(
+                    prompt, add_bos=True, add_eos=False)[-512:]])
+                out_ids, _ = gen_model.generate(
+                    ids.to(next(gen_model.parameters()).device),
+                    max_new_tokens=48, temperature=0.7, top_k=40, top_p=0.9,
+                )
+                reply = chatbot.decode(out_ids[0, ids.shape[1]:].tolist())
+                print(f"  🗣️ Q: {question}\n     A: {reply}")
+        except Exception as _gen_err:
+            print(f"  ⚠️ Reply sample skipped ({type(_gen_err).__name__}: {_gen_err})")
 
 
 def ddp_worker(rank, world_size, cfg, master_port):
