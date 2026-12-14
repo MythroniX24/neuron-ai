@@ -93,12 +93,13 @@ class ConversationManager:
             max_history_turns=max_history_turns,
         )
         
-        # Generation parameters
-        self.temperature = 0.8
+        # Generation parameters. A 100M model drifts into loops at high
+        # temperature, so default a little cooler and penalise repeats.
+        self.temperature = 0.7
         self.top_k = 40
         self.top_p = 0.9
         self.max_new_tokens = 512
-        self.repetition_penalty = 1.05
+        self.repetition_penalty = 1.1
     
     def chat(
         self,
