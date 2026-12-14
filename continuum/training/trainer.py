@@ -618,16 +618,34 @@ class ContinuumTrainer:
         val_loader,
         max_batches: int = 20,
     ) -> Dict[str, float]:
-        """Validation loop."""
+        """Validation loop.
+
+        ⚡ FIX (dishonest val number): two problems made the printed val_loss
+        describe a different task than the model's real quality.
+          1. Only the FIRST `max_batches` batches were scored, and every bucket
+             sampler here yields the SHORTEST samples first. The number covered
+             the easy tail of the split only.
+          2. The batch CE values were averaged per batch, not per token. A batch
+             with 20 supervised tokens weighed the same as one with 400.
+        This loop now strides over the WHOLE loader (every length bucket) and
+        averages CE by supervised token count, so `val_loss` is the CE an
+        ordinary sample sees. The checkpoint's "best" flag is chosen from it.
+        """
         self.model.eval()
-        total_loss = 0.0
-        total_ce = 0.0
+        total_ce_tokens = 0.0
+        total_tokens = 0
+        total_ce_sum = 0.0
         total_loops = 0.0
         n_batches = 0
 
-        for batch in val_loader:
+        n_available = len(val_loader) if hasattr(val_loader, "__len__") else max_batches
+        stride = max(1, n_available // max_batches) if max_batches else 1
+
+        for batch_idx, batch in enumerate(val_loader):
             if n_batches >= max_batches:
                 break
+            if stride > 1 and batch_idx % stride != 0:
+                continue
 
             input_ids = batch["input_ids"].to(self.device, non_blocking=True)
             labels = batch["labels"].to(self.device, non_blocking=True)
@@ -664,34 +682,39 @@ class ContinuumTrainer:
 
             # ⚡ OPTIMIZE: Call .item() once (was called twice for same tensor!)
             ce_val = ce.item()
-            total_loss += ce_val
-            total_ce += ce_val
+            n_tok = int((shift_labels != -100).sum())
+            total_ce_tokens += ce_val * n_tok
+            total_ce_sum += ce_val
+            total_tokens += n_tok
             total_loops += result["n_loops"]
             n_batches += 1
 
-        # ⚡ DDP: each rank validates its own shard. Average the totals so
-        # every rank gets the same number (needed: they must agree on which
-        # epoch is "best", or they save different checkpoints).
+        # ⚡ DDP: each rank validates its own shard. Sum the totals so every
+        # rank gets the same number (needed: they must agree on which epoch is
+        # "best", or they save different checkpoints).
         if self.is_ddp:
             import torch.distributed as _dist
-            t = torch.tensor([total_loss, total_ce, total_loops, float(n_batches)],
+            t = torch.tensor([total_ce_tokens, float(total_tokens), total_ce_sum,
+                              total_loops, float(n_batches)],
                              device=self.device if self.device == "cuda" else "cpu",
                              dtype=torch.float64)
             _dist.all_reduce(t, op=_dist.ReduceOp.SUM)
-            total_loss, total_ce, total_loops, n_batches = (
-                t[0].item(), t[1].item(), t[2].item(), int(t[3].item())
+            total_ce_tokens, total_tokens, total_ce_sum, total_loops, n_batches = (
+                t[0].item(), int(t[1].item()), t[2].item(), t[3].item(), int(t[4].item())
             )
 
-        # ⚡ REPORT: say how many batches the number covers. The old run printed
-        # val_loss from 20 batches without saying so, and a length-sorted
-        # sampler made those the 20 SHORTEST samples of the split — a number
-        # far better than the model's real quality (2.1 vs 6.5 measured on
-        # ordinary samples). The caller now asks for a wide, shuffled sample.
+        # Token-weighted CE: the loss an ordinary sample sees. val_ppl uses the
+        # same number so per-token and per-reply perplexity stay consistent.
+        val_loss = total_ce_tokens / max(total_tokens, 1)
+        val_ppl = math.exp(val_loss)
+
+        # ⚡ REPORT: say how many batches the number covers.
         return {
-            "val_loss": total_loss / max(n_batches, 1),
-            "val_ppl": math.exp(total_ce / max(n_batches, 1)),
+            "val_loss": val_loss,
+            "val_ppl": val_ppl,
             "val_loops": total_loops / max(n_batches, 1),
             "val_batches": float(n_batches),
+            "val_tokens": float(total_tokens),
         }
 
     def train(
