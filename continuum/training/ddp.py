@@ -36,6 +36,7 @@ Usage (shell):
 """
 
 import datetime
+import json
 import os
 import socket
 
@@ -274,7 +275,7 @@ def _train_rank(rank, world_size, cfg, device, backend):
         use_parallel_forward=True,
     )
 
-    trainer.train(
+    history = trainer.train(
         train_loader=train_loader,
         val_loader=val_loader,
         num_epochs=cfg["epochs"],
@@ -294,6 +295,29 @@ def _train_rank(rank, world_size, cfg, device, backend):
         }, export)
         size_mb = os.path.getsize(export) / (1024 * 1024)
         print(f"  ✅ Exported {export} ({size_mb:.0f} MB FP32)")
+
+        # ⚡ KEEP THE RUN RECORD: the notebook needs these metrics after the
+        # DDP processes exit (CELL 8b writes training_summary.json from them),
+        # and a copy of the tokenizer makes the output usable on its own even
+        # if the session is killed later.
+        try:
+            with open(os.path.join(cfg["checkpoint_dir"], "ddp_history.json"), "w") as f:
+                json.dump({
+                    "timestamp": datetime.datetime.now().isoformat(),
+                    "model_params": int(trainer.raw_model.num_params),
+                    "train_losses": history.get("train_losses", []),
+                    "val_losses": history.get("val_losses", []),
+                    "val_ppls": history.get("val_ppls", []),
+                    "epochs": history.get("epochs", []),
+                    "global_step": int(trainer.global_step),
+                    "best_val_loss": float(trainer.best_val_loss),
+                }, f, indent=2)
+            import shutil
+            shutil.copy(cfg["tokenizer"],
+                        os.path.join(cfg["checkpoint_dir"], "tokenizer_4k.json"))
+            print("  ✅ Saved ddp_history.json and tokenizer_4k.json")
+        except Exception as _hist_err:
+            print(f"  ⚠️ History/tokenizer save skipped ({_hist_err})")
 
         # ⚡ PROOF: print real replies from the weights we just saved. Before
         # this, a run could end with a good-looking val_loss and a model that
