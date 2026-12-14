@@ -91,6 +91,16 @@ class QuantizedLinear(nn.Module):
             self._weight_fp_cached = self.weight_int8.float() * self.scale.float()
         return self._weight_fp_cached
 
+    @property
+    def weight(self) -> torch.Tensor:
+        """Dequantized FP32 weight, so code written for nn.Linear also runs here.
+
+        The model's GLT scan reads `mixer.W_o.weight` directly. A quantized
+        layer has no `weight` parameter (it stores weight_int8 + scale), so
+        that access used to crash with AttributeError during INT8 inference.
+        """
+        return self._ensure_dequantized()
+
     def _ensure_torchao(self):
         """Lazily create torchao-backed INT8 linear for real speed."""
         if self._torchao_linear is not None:

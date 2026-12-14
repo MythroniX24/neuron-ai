@@ -670,8 +670,15 @@ class ContinuumModel(nn.Module):
         # Lazy import to avoid circular dependency with the training module
         from continuum.training.parallel_scan import glt_parallel_forward_with_state
 
+        # ⚡ Quantized layers (INT8 inference) store weight_int8 + scale and
+        # expose a dequantized `weight` property. Cast to the activation dtype
+        # so the scan stays FP16/BF16 under AMP instead of promoting to FP32.
+        w_o = mixer.W_o.weight
+        if w_o.dtype != x_norm.dtype:
+            w_o = w_o.to(x_norm.dtype)
+
         o, final_state = glt_parallel_forward_with_state(
-            k, v, q, gamma, iota, r_gate, mixer.W_o.weight,
+            k, v, q, gamma, iota, r_gate, w_o,
             chunk_size=None,
             # ⚡ SPEED: the exact einsum scan runs in 128-token chunks. The
             # recurrence is linear, so carrying the final state from chunk to
