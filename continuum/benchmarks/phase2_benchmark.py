@@ -110,6 +110,11 @@ class QuantizedLinearINT4(nn.Module):
         self._cached_device = current_device
         return self._weight_fp_cached
 
+    @property
+    def weight(self) -> torch.Tensor:
+        """Dequantized weight, so nn.Linear-style access still works."""
+        return self._dequantize()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight_fp = self._dequantize().to(device=x.device, dtype=x.dtype)
         bias_fp = (self._bias.to(device=x.device, dtype=x.dtype)
@@ -148,6 +153,52 @@ def _estimate_model_size_mb(model) -> float:
     for b in model.buffers():
         total += b.numel() * b.element_size()
     return total / (1024 * 1024)
+
+
+# ============================================================================
+# Checkpoint loading
+# ============================================================================
+
+_CKPT_CACHE = {}
+
+
+def _read_checkpoint(checkpoint_path: str):
+    """Load a checkpoint once per process (it can be hundreds of MB)."""
+    if checkpoint_path not in _CKPT_CACHE:
+        data = None
+        if checkpoint_path and os.path.exists(checkpoint_path):
+            data = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        _CKPT_CACHE[checkpoint_path] = data
+    return _CKPT_CACHE[checkpoint_path]
+
+
+def _build_max_model(checkpoint_path: str):
+    """Create Continuum-Max with the checkpoint's architecture and vocabulary.
+
+    ⚡ FIX: this used to be create_continuum_max(), whose default vocab is
+    16000. A 4K-tokenizer checkpoint (3834) then failed to load with
+    `size mismatch for embedding.embed_table.weight`, so every benchmark run
+    after a 4K training run crashed.
+    """
+    ckpt = _read_checkpoint(checkpoint_path)
+    cfg = ckpt.get("config") if isinstance(ckpt, dict) else None
+    if cfg is not None:
+        from continuum.model.model import ContinuumModel
+        model = ContinuumModel(cfg)
+        print(f"Model from checkpoint config: vocab={cfg.vocab_size}, "
+              f"d_model={cfg.d_model}, layers={cfg.n_layers}")
+    else:
+        model = create_continuum_max()
+    if isinstance(ckpt, dict):
+        model.load_state_dict(ckpt.get("model_state_dict", ckpt))
+    return model
+
+
+def _target_vocab(checkpoint_path: str) -> int:
+    """Vocabulary size the draft model must share with the target model."""
+    ckpt = _read_checkpoint(checkpoint_path)
+    cfg = ckpt.get("config") if isinstance(ckpt, dict) else None
+    return cfg.vocab_size if cfg is not None else 16000
 
 
 # ============================================================================
@@ -279,18 +330,13 @@ def run_phase2_benchmark(
 
     results = []
 
-    # Helper: load checkpoint if available
-    def _load_ckpt(m):
-        if checkpoint_path and os.path.exists(checkpoint_path):
-            ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-            m.load_state_dict(ckpt.get("model_state_dict", ckpt))
+    target_vocab = _target_vocab(checkpoint_path)
 
     # ─── 1. BASELINE ──────────────────────────────────────────────────────
     print("\n" + "=" * 50)
     print("1/8 BASELINE: FP32")
     print("=" * 50)
-    m = create_continuum_max()
-    _load_ckpt(m)
+    m = _build_max_model(checkpoint_path)
     eng = ContinuumInference(m, tokenizer=tokenizer, device=device, dtype=dtype,
                              quantize=False, use_compile=False)
     r = benchmark_engine(eng, tokenizer, "1. Baseline (FP32)", prompts, max_new_tokens)
@@ -302,8 +348,7 @@ def run_phase2_benchmark(
     print("\n" + "=" * 50)
     print("2/8 INT8 Quantization")
     print("=" * 50)
-    m = create_continuum_max()
-    _load_ckpt(m)
+    m = _build_max_model(checkpoint_path)
     eng = ContinuumInference(m, tokenizer=tokenizer, device=device, dtype=dtype,
                              quantize=True, use_compile=False)
     r = benchmark_engine(eng, tokenizer, "2. INT8 Quant", prompts, max_new_tokens)
@@ -316,8 +361,7 @@ def run_phase2_benchmark(
     print("\n" + "=" * 50)
     print("3/8 INT4 Quantization (2x smaller than INT8)")
     print("=" * 50)
-    m = create_continuum_max()
-    _load_ckpt(m)
+    m = _build_max_model(checkpoint_path)
     _apply_int4_to_model(m)
     m.to(device).to(dtype).eval()
     eng = ContinuumInference(m, tokenizer=tokenizer, device=device, dtype=dtype,
@@ -334,8 +378,7 @@ def run_phase2_benchmark(
         print("\n" + "=" * 50)
         print("4/8 torch.compile (max-autotune)")
         print("=" * 50)
-        m = create_continuum_max()
-        _load_ckpt(m)
+        m = _build_max_model(checkpoint_path)
         eng = ContinuumInference(m, tokenizer=tokenizer, device=device, dtype=dtype,
                                  quantize=False, use_compile=True, use_max_autotune=True)
         r = benchmark_engine(eng, tokenizer, "4. torch.compile", prompts, max_new_tokens)
@@ -348,8 +391,7 @@ def run_phase2_benchmark(
         print("\n" + "=" * 50)
         print("5/8 INT8 + torch.compile")
         print("=" * 50)
-        m = create_continuum_max()
-        _load_ckpt(m)
+        m = _build_max_model(checkpoint_path)
         eng = ContinuumInference(m, tokenizer=tokenizer, device=device, dtype=dtype,
                                  quantize=True, use_compile=True, use_max_autotune=True)
         r = benchmark_engine(eng, tokenizer, "5. INT8 + compile", prompts, max_new_tokens)
@@ -362,8 +404,7 @@ def run_phase2_benchmark(
         print("\n" + "=" * 50)
         print("6/8 INT4 + torch.compile")
         print("=" * 50)
-        m = create_continuum_max()
-        _load_ckpt(m)
+        m = _build_max_model(checkpoint_path)
         _apply_int4_to_model(m)
         m.to(device).to(dtype).eval()
         eng = ContinuumInference(m, tokenizer=tokenizer, device=device, dtype=dtype,
@@ -380,9 +421,10 @@ def run_phase2_benchmark(
     print("\n" + "=" * 50)
     print("7/8 Speculative Decoding (Nano 5M → Max 100M)")
     print("=" * 50)
-    nano = create_continuum_nano()
-    m = create_continuum_max()
-    _load_ckpt(m)
+    # ⚡ FIX: draft model must use the SAME vocab as the target, otherwise
+    # draft token ids mean different words and no draft is ever accepted.
+    nano = create_continuum_nano(vocab_size=target_vocab)
+    m = _build_max_model(checkpoint_path)
     sd = ContinuumSpeculativeDecoder(
         draft_model=nano, target_model=m, tokenizer=tokenizer,
         device=device, dtype=dtype, quantize_target=True,
@@ -402,9 +444,8 @@ def run_phase2_benchmark(
         print("\n" + "=" * 50)
         print("8/8 MAX: Spec Decode + INT8 + compile")
         print("=" * 50)
-        nano = create_continuum_nano()
-        m = create_continuum_max()
-        _load_ckpt(m)
+        nano = create_continuum_nano(vocab_size=target_vocab)
+        m = _build_max_model(checkpoint_path)
         sd = ContinuumSpeculativeDecoder(
             draft_model=nano, target_model=m, tokenizer=tokenizer,
             device=device, dtype=dtype, quantize_target=True,
