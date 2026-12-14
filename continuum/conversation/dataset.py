@@ -180,6 +180,80 @@ def get_tulu_data(max_samples: Optional[int] = None) -> List[Dict]:
 
 
 # ============================================================================
+# Module-level helpers for bucketed DataLoader (picklable for multiprocessing)
+# ============================================================================
+# These MUST live at module scope so that torch DataLoader workers (spawn/fork)
+# can pickle them. Defining them inside get_bucket_dataloader makes them local
+# classes/functions, which are NOT picklable -> "Can't get local object" error.
+
+
+def bucket_collate_fn(batch):
+    """Collate a batch of (input_ids, labels) tensors into a dict."""
+    import torch
+    from torch.nn.utils.rnn import pad_sequence
+    input_ids = [item[0] for item in batch]
+    labels = [item[1] for item in batch]
+    input_ids_padded = pad_sequence(input_ids, batch_first=True, padding_value=0)
+    labels_padded = pad_sequence(labels, batch_first=True, padding_value=-100)
+    return {
+        "input_ids": input_ids_padded,
+        "labels": labels_padded,
+    }
+
+
+class BucketDataset:
+    """Picklable dataset wrapper for bucketed sampling."""
+
+    def __init__(self, samples, indices):
+        import torch
+        self.samples = [
+            (torch.tensor(samples[i][0], dtype=torch.long),
+             torch.tensor(samples[i][1], dtype=torch.long))
+            for i in indices
+        ]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        return self.samples[idx]
+
+
+class BucketBatchSampler:
+    """Picklable batch sampler that groups similar-length sequences."""
+
+    def __init__(self, indices, lengths, batch_size, shuffle=True):
+        self.indices = indices
+        self.lengths = [lengths[i] for i in indices]
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+
+    def __iter__(self):
+        import random
+        paired = list(zip(self.indices, self.lengths))
+        paired.sort(key=lambda x: x[1])
+        if self.shuffle:
+            chunks = [paired[i:i + self.batch_size * 10]
+                     for i in range(0, len(paired), self.batch_size * 10)]
+            random.shuffle(chunks)
+            paired = []
+            for chunk in chunks:
+                random.shuffle(chunk)
+                paired.extend(chunk)
+        for i in range(0, len(paired), self.batch_size):
+            batch = [p[0] for p in paired[i:i + self.batch_size]]
+            if len(batch) == self.batch_size:
+                yield batch
+
+    def __len__(self):
+        full_batches = 0
+        for i in range(0, len(self.indices), self.batch_size):
+            if i + self.batch_size <= len(self.indices):
+                full_batches += 1
+        return full_batches
+
+
+# ============================================================================
 # Dataset Builder
 # ============================================================================
 
@@ -624,8 +698,7 @@ class ConversationalDataset:
             DataLoader with bucket-grouped batches
         """
         import torch
-        from torch.nn.utils.rnn import pad_sequence
-        from torch.utils.data import DataLoader, Dataset, Sampler
+        from torch.utils.data import DataLoader
         
         # Handle subset (for train/val split)
         if subset_indices is not None:
@@ -635,92 +708,10 @@ class ConversationalDataset:
         
         # Sort samples by length for bucket grouping
         sample_lengths = [len(s[0]) for s in active_samples]
-        sorted_indices = sorted(range(len(sample_lengths)), key=lambda i: sample_lengths[i])
         
-        # Divide into buckets
-        bucket_size = max(1, len(sorted_indices) // num_buckets)
-        buckets = []
-        for i in range(0, len(sorted_indices), bucket_size):
-            bucket = sorted_indices[i:i + bucket_size]
-            if len(bucket) >= batch_size:  # Only keep usable buckets
-                buckets.append(bucket)
-        
-        class BucketDataset(Dataset):
-            def __init__(self, samples, indices):
-                # ⚡ OPTIMIZE: Pre-convert indexed samples to tensors at init.
-                # Same optimization as _Dataset above — avoids per-item torch.tensor().
-                self.samples = [
-                    (torch.tensor(samples[i][0], dtype=torch.long),
-                     torch.tensor(samples[i][1], dtype=torch.long))
-                    for i in indices
-                ]
-            
-            def __len__(self):
-                return len(self.samples)
-            
-            def __getitem__(self, idx):
-                return self.samples[idx]
-        
-        def collate_fn(batch):
-            input_ids = [item[0] for item in batch]
-            labels = [item[1] for item in batch]
-            
-            # With bucket sampler, sequences have similar lengths → minimal padding
-            input_ids_padded = pad_sequence(input_ids, batch_first=True, padding_value=0)
-            labels_padded = pad_sequence(labels, batch_first=True, padding_value=-100)
-            
-            return {
-                "input_ids": input_ids_padded,
-                "labels": labels_padded,
-            }
-        
-        # Create one DataLoader per bucket and chain them (simple approach)
-        # Or use a flat dataset with indices grouped by length for each epoch
-        all_indices = []
-        for bucket in buckets:
-            if shuffle:
-                random.shuffle(bucket)
-            all_indices.extend(bucket)
-        
-        # Reshuffle bucket order each epoch via a BatchSampler that groups by length
-        class BucketBatchSampler(Sampler):
-            def __init__(self, indices, lengths, batch_size, shuffle=True):
-                self.indices = indices
-                self.lengths = [lengths[i] for i in indices]
-                self.batch_size = batch_size
-                self.shuffle = shuffle
-            
-            def __iter__(self):
-                # Sort by length, then create batches from consecutive items
-                paired = list(zip(self.indices, self.lengths))
-                paired.sort(key=lambda x: x[1])
-                if self.shuffle:
-                    # Shuffle within groups of batch_size * 10 to add randomness
-                    # while keeping length similarity
-                    chunks = [paired[i:i + self.batch_size * 10] 
-                             for i in range(0, len(paired), self.batch_size * 10)]
-                    random.shuffle(chunks)
-                    paired = []
-                    for chunk in chunks:
-                        random.shuffle(chunk)
-                        paired.extend(chunk)
-                
-                # Create batches from consecutive similar-length items
-                for i in range(0, len(paired), self.batch_size):
-                    batch = [p[0] for p in paired[i:i + self.batch_size]]
-                    if len(batch) == self.batch_size:
-                        yield batch
-            
-            def __len__(self):
-                # ⚡ FIX: Only count batches that will actually be yielded (== batch_size)
-                # Before: len // batch_size overcounted when last chunk < batch_size
-                # This made tqdm progress bar show wrong total → confusing ETA
-                full_batches = 0
-                for i in range(0, len(self.indices), self.batch_size):
-                    if i + self.batch_size <= len(self.indices):
-                        full_batches += 1
-                return full_batches
-        
+        # ⚡ FIX: Use module-level picklable classes (not inner classes).
+        # Inner classes cannot be pickled -> DataLoader workers fail with
+        # "Can't get local object '...BucketDataset'" under spawn/fork.
         batch_sampler = BucketBatchSampler(
             list(range(len(active_samples))),
             sample_lengths,
@@ -731,7 +722,7 @@ class ConversationalDataset:
         return DataLoader(
             BucketDataset(active_samples, list(range(len(active_samples)))),
             batch_sampler=batch_sampler,
-            collate_fn=collate_fn,
+            collate_fn=bucket_collate_fn,
             num_workers=num_workers,
             pin_memory=pin_memory,
             persistent_workers=persistent_workers and num_workers > 0,
