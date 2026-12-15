@@ -205,6 +205,19 @@ class AnchorAttention(nn.Module):
         self.invalidate_weight_cache()
         return super()._load_from_state_dict(*args, **kwargs)
 
+    def _apply(self, fn):
+        """Clear derived caches whenever the module moves device/dtype.
+
+        Cached tensors (_fused_kv_weight etc.) are created with torch.cat and are
+        NOT views of W_qkv, so .to('cpu')/.cuda() moves the parameters but leaves
+        the stale caches on the old device -> device-mismatch crash. Invalidate
+        them here so the next forward rebuilds on the new device.
+        """
+        out = super()._apply(fn)
+        if hasattr(self, "invalidate_weight_cache"):
+            self.invalidate_weight_cache()
+        return out
+
     def _get_fused_kv_weight(self):
         """Return pre-concatenated K+V weight, refreshed when W_qkv changes.
         
@@ -220,7 +233,9 @@ class AnchorAttention(nn.Module):
         """
         fmt = getattr(self, "_w_qkv_format", "linear")
         if fmt == "int8":
-            if getattr(self, "_fused_kv_quant_cache", None) is None:
+            _cached = getattr(self, "_fused_kv_quant_cache", None)
+            _wdev = getattr(getattr(self.W_qkv, "weight_int8", None), "device", None)
+            if _cached is None or (_wdev is not None and _cached.device != _wdev):
                 w = self.W_qkv._dequantize()
                 self._fused_kv_quant_cache = torch.cat([
                     w[self.q_dim:self.q_dim + self.kv_dim],
@@ -228,7 +243,9 @@ class AnchorAttention(nn.Module):
                 ], dim=0)
             return self._fused_kv_quant_cache
         if fmt in ("int4", "quantized"):
-            if getattr(self, "_fused_kv_quant_cache", None) is None:
+            _cached = getattr(self, "_fused_kv_quant_cache", None)
+            _wdev = getattr(getattr(self.W_qkv, "weight_int8", None), "device", None)
+            if _cached is None or (_wdev is not None and _cached.device != _wdev):
                 w = self.W_qkv._dequantize()
                 self._fused_kv_quant_cache = torch.cat([
                     w[self.q_dim:self.q_dim + self.kv_dim],
@@ -237,7 +254,9 @@ class AnchorAttention(nn.Module):
             return self._fused_kv_quant_cache
 
         ver = self.W_qkv.weight._version
-        if self._fused_kv_weight is None or self._fused_kv_version != ver:
+        _wdev = getattr(self.W_qkv.weight, "device", None)
+        if (self._fused_kv_weight is None or self._fused_kv_version != ver or
+                (_wdev is not None and self._fused_kv_weight.device != _wdev)):
             # ⚡ Keep autograd tracking (NO .data!) — gradients must flow through window cache
             w = self.W_qkv.weight
             self._fused_kv_weight = torch.cat([
