@@ -82,14 +82,41 @@ class QuantizedLinearINT4(nn.Module):
         if hasattr(linear, 'bias') and linear.bias is not None:
             self.register_buffer('_bias', linear.bias.data.clone())
 
-        # Dequant cache (invalidated on device change)
+        # Dequant cache (invalidated on device/dtype change)
         self._weight_fp_cached = None
         self._cached_device = None
+        self._cached_dtype = None
+
+    def _apply(self, fn):
+        """⚡ FIX: drop the cached dequantized weight on .to()/dtype moves —
+        same stale-cache class as QuantizedLinear (FP32 cache kept after a
+        half-precision move)."""
+        out = super()._apply(fn)
+        self._weight_fp_cached = None
+        self._cached_device = None
+        self._cached_dtype = None
+        return out
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        """⚡ FIX: drop the cached dequantized weight after a buffer load."""
+        self._weight_fp_cached = None
+        self._cached_device = None
+        self._cached_dtype = None
+        return super()._load_from_state_dict(*args, **kwargs)
+
+    def invalidate_cache(self):
+        """Drop the cached dequantized weight (deepcopy/export)."""
+        self._weight_fp_cached = None
+        self._cached_device = None
+        self._cached_dtype = None
 
     def _dequantize(self):
         """Dequantize to float32. Cached; invalidated on device change."""
         current_device = self._packed.device
-        if self._weight_fp_cached is not None and self._cached_device == current_device:
+        _cdt = self._packed.float().dtype
+        if (self._weight_fp_cached is not None
+                and self._cached_device == current_device
+                and self._cached_dtype == _cdt):
             return self._weight_fp_cached
 
         if self.bits == 4:
@@ -108,6 +135,7 @@ class QuantizedLinearINT4(nn.Module):
 
         self._weight_fp_cached = weight_fp * self._scale.float()
         self._cached_device = current_device
+        self._cached_dtype = _cdt
         return self._weight_fp_cached
 
     @property

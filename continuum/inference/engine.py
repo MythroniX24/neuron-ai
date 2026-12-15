@@ -81,14 +81,56 @@ class QuantizedLinear(nn.Module):
 
         self._weight_fp_cached = None
         self._torchao_linear = None
+        self._cached_device = None
+        self._cached_dtype = None
+
+    def _apply(self, fn):
+        """Drop cached dequantized weight and torchao copy on device/dtype move.
+
+        ⚡ FIX (v6-generation crash class): _weight_fp_cached and
+        _torchao_linear are plain attributes / sub-modules, NOT buffers, so
+        .to()/.cuda() moves weight_int8/scale but leaves both caches on the
+        old device/dtype -> 'mat2 is on cuda, different from cpu' or
+        'Half and Float' crashes. Invalidate here so the next forward
+        rebuilds on the new device/dtype.
+        """
+        out = super()._apply(fn)
+        self._weight_fp_cached = None
+        self._torchao_linear = None
+        self._cached_device = None
+        self._cached_dtype = None
+        return out
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        """Drop caches whenever quantized buffers are (re)loaded."""
+        self._weight_fp_cached = None
+        self._torchao_linear = None
+        self._cached_device = None
+        self._cached_dtype = None
+        return super()._load_from_state_dict(*args, **kwargs)
+
+    def invalidate_cache(self):
+        """Drop cached dequantized weight and torchao copy (deepcopy/export)."""
+        self._weight_fp_cached = None
+        self._torchao_linear = None
+        self._cached_device = None
+        self._cached_dtype = None
 
     def _dequantize(self) -> torch.Tensor:
         """Return the dequantized FP32 weight (int8 * scale)."""
         return self.weight_int8.float() * self.scale.float()
 
     def _ensure_dequantized(self):
-        if self._weight_fp_cached is None:
+        # Rebuild whenever the buffers moved device/dtype (device check only
+        # is NOT enough: .to(dtype) keeps the device but changes dtype, and
+        # the stale FP32 cache then mismatches a half-precision input).
+        dev = self.weight_int8.device
+        dt = self.weight_int8.float().dtype
+        if (self._weight_fp_cached is None or self._cached_device != dev
+                or self._cached_dtype != dt):
             self._weight_fp_cached = self.weight_int8.float() * self.scale.float()
+            self._cached_device = dev
+            self._cached_dtype = dt
         return self._weight_fp_cached
 
     @property
@@ -104,7 +146,17 @@ class QuantizedLinear(nn.Module):
     def _ensure_torchao(self):
         """Lazily create torchao-backed INT8 linear for real speed."""
         if self._torchao_linear is not None:
-            return self._torchao_linear
+            # ⚡ FIX: a cached torchao copy made on another device/dtype is
+            # stale — _apply() drops it on .to(), but a directly moved input
+            # (or a state load) must not reuse it either. Rebuild if the
+            # torchao weights live on a different device than the buffers.
+            try:
+                _tw = next(self._torchao_linear.parameters())
+            except Exception:
+                _tw = None
+            if _tw is not None and _tw.device == self.weight_int8.device:
+                return self._torchao_linear
+            self._torchao_linear = None
         if not QuantizedLinear._use_torchao:
             return None
         try:
@@ -130,7 +182,15 @@ class QuantizedLinear(nn.Module):
             return ao_linear(x)
         # Fallback: cached FP32 dequantization
         weight_fp = self._ensure_dequantized()
-        return nn.functional.linear(x, weight_fp, self.bias)
+        # ⚡ FIX: dequantized weight is always FP32, but the model may run in
+        # FP16/BF16 after .to(dtype). Cast to the input dtype (and device) so
+        # nn.functional.linear never raises 'Half and Float'.
+        if weight_fp.dtype != x.dtype or weight_fp.device != x.device:
+            weight_fp = weight_fp.to(device=x.device, dtype=x.dtype)
+        bias = self.bias
+        if bias is not None and (bias.dtype != x.dtype or bias.device != x.device):
+            bias = bias.to(device=x.device, dtype=x.dtype)
+        return nn.functional.linear(x, weight_fp, bias)
 
 
 # ============================================================================
@@ -761,16 +821,33 @@ def clear_runtime_caches(model) -> None:
     "Only Tensors created explicitly by the user support deepcopy" — which is
     why the Kaggle INT8/phone export was silently skipped after training.
     Call this before copying, saving or re-quantizing a model.
+
+    ⚡ Also drops the FlexAttention score-mod cache and every quantized
+    layer's torchao copy: both are plain attributes (not buffers) that
+    survive .to()/load_state_dict on the old device/dtype and break
+    deepcopy or the next forward after a move.
     """
     for module in model.modules():
         for attr in ("_fused_kv_weight", "_fused_kv_quant_cache",
                      "_cached_static_k", "_cached_static_v", "_last_gates",
-                     "_weight_fp_cached"):
+                     "_weight_fp_cached", "_torchao_linear"):
             if hasattr(module, attr):
                 try:
                     setattr(module, attr, None)
                 except Exception:
                     pass
+        # Flex score_mod closures capture alibi slopes; stale after a move.
+        if hasattr(module, "_score_mod_cache"):
+            try:
+                module._score_mod_cache.clear()
+            except Exception:
+                pass
+        # QuantizedLinears keep their own device/dtype invalidation keys.
+        if hasattr(module, "invalidate_cache"):
+            try:
+                module.invalidate_cache()
+            except Exception:
+                pass
 
 
 def apply_int8_quantization(model) -> None:

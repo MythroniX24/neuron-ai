@@ -195,9 +195,13 @@ class AnchorAttention(nn.Module):
         """
         self._fused_kv_weight = None
         self._fused_kv_version = -1
-        self._fused_kv_quant_cache = None
         self._cached_static_k = None
         self._cached_static_v = None
+        # Flex score_mod closures capture `self.alibi_slopes` (a buffer).
+        # `.to()` REPLACES that buffer tensor, so a cached closure keeps the
+        # OLD device/dtype slopes and crashes the next flex forward after a
+        # move. Clear the cache here too. (SDPA path does not use it.)
+        self._score_mod_cache.clear()
 
     def _load_from_state_dict(self, *args, **kwargs):
         """Clear derived caches whenever weights are loaded (load_state_dict may
@@ -235,6 +239,9 @@ class AnchorAttention(nn.Module):
         if fmt == "int8":
             _cached = getattr(self, "_fused_kv_quant_cache", None)
             _wdev = getattr(getattr(self.W_qkv, "weight_int8", None), "device", None)
+            # Dequantized weight is always FP32 (int8.float() * scale.float()),
+            # so dtype never changes under us; device move is the only stale
+            # case here. A full .to() also fires _apply -> invalidate (below).
             if _cached is None or (_wdev is not None and _cached.device != _wdev):
                 w = self.W_qkv._dequantize()
                 self._fused_kv_quant_cache = torch.cat([
