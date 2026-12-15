@@ -26,3 +26,9 @@ These rules apply to every change in this repository.
 
 - Change speed only in ways that keep the math the same. Do not change model quality.
 - Check the change with a compile or a focused test before you push.
+
+## 5. Kaggle training runs
+
+- Never start, push or restart a Kaggle training run without asking the user first.
+- Wait for a clear "yes" from the user before every run.
+- Checking status, logs and outputs is allowed without asking.
