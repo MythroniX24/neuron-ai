@@ -784,6 +784,9 @@ def apply_int8_quantization(model) -> None:
     """
     from continuum.model.attention import AnchorAttention
 
+    # Drop stale FP32 caches before swapping W_qkv for QuantizedLinear.
+    clear_runtime_caches(model)
+
     def _quantize_module(module):
         for name, child in module.named_children():
             if isinstance(child, nn.Linear) and child.in_features > 64:
