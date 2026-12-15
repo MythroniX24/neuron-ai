@@ -936,6 +936,20 @@ class ContinuumTrainer:
         path = os.path.join(self.checkpoint_dir, f"checkpoint_epoch_{epoch+1}.pt")
         torch.save(checkpoint, path)
 
+        # ⚡ DISK: keep only the newest epoch file. One checkpoint is ~1.1 GiB
+        # (weights + AdamW state). Kaggle's /kaggle/working holds 20 GiB, and a
+        # 12-epoch run saved 13 epoch files + best_model.pt (~16 GiB). A full
+        # disk makes torch.save fail mid-training and loses the run. The best
+        # model is kept in its own file, so nothing needed is removed.
+        keep_name = os.path.basename(path)
+        for name in os.listdir(self.checkpoint_dir):
+            if (name.startswith("checkpoint_epoch_") and name.endswith(".pt")
+                    and name != keep_name):
+                try:
+                    os.remove(os.path.join(self.checkpoint_dir, name))
+                except OSError:
+                    pass
+
         if is_best:
             best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
             torch.save(checkpoint, best_path)
