@@ -284,7 +284,10 @@ def _train_rank(rank, world_size, cfg, device, backend):
         grad_accum_steps=cfg["grad_accum"],
     )
 
-    trainer.save_checkpoint(cfg["epochs"], is_best=True)
+    # is_best=False: best_model.pt already holds the best-validation epoch.
+    # Passing True here overwrote it with the LAST epoch, which can be worse
+    # than the best (the cosine tail often ends slightly above the best val).
+    trainer.save_checkpoint(cfg["epochs"], is_best=False)
     if rank == 0:
         # Same file the single-GPU notebook and the phone loader expect.
         export = os.path.join(cfg["checkpoint_dir"], "continuum_max_for_mobile.pt")
