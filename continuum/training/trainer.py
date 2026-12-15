@@ -178,8 +178,12 @@ class ContinuumTrainer:
         # log said "training uses GPU 0 only" while rank 1 was already training
         # on cuda:1. Report the truth for the process type we are in.
         if self.is_ddp:
+            # gloo runs on CPU (backend != nccl); get_device_name would crash there.
+            _dev_name = (torch.cuda.get_device_name(device)
+                         if torch.cuda.is_available() and str(device).startswith("cuda")
+                         else "cpu")
             print(f"  ✅ DDP: {self.world_size} GPU processes; this rank is "
-                  f"{self.rank} on {device} ({torch.cuda.get_device_name(device)})")
+                  f"{self.rank} on {device} ({_dev_name})")
         elif use_multi_gpu and device == "cuda" and torch.cuda.device_count() > 1:
             print(f"  ℹ️  Single-process trainer: {torch.cuda.device_count()} GPUs "
                   f"visible, this process uses {device} only. Training on both "
