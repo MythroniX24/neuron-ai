@@ -454,7 +454,17 @@ class ContinuumSpeculativeDecoder:
         ]
         return glt_copy, window_copy
 
-    @torch.inference_mode()
+    # ⚡ FIX (reproduced): generate() must NOT carry @torch.inference_mode.
+    # With stream=False this wrapper now runs _generate_collecting()
+    # eagerly in the caller, but with stream=True it returns the
+    # _generate_streaming() generator — a lazy generator created inside an
+    # inference_mode context captures inference tensors, and the first
+    # iteration (outside the wrapper) crashed with 'Inference tensors
+    # cannot be saved for backward'. The ORIGINAL code hid this because
+    # generate() being itself a generator meant the decorator never ran
+    # the body at call time. Drop the decorator; _generate_streaming and
+    # _generate_collecting each run under their own inference_mode, and
+    # the prefill below is pure inference too.
     def generate(
         self,
         prompt: str,
@@ -473,6 +483,15 @@ class ContinuumSpeculativeDecoder:
         3. Accept matches, fall back to target on mismatch
 
         Returns: string (stream=False) or generator of tokens (stream=True)
+
+        ⚡ FIX (reproduced): this function used to contain both `yield` and a
+        `return string` — Python makes any function with `yield` a generator,
+        so stream=False returned a generator object, not a string. The
+        benchmark (phase2_benchmark.py) then measured an un-consumed
+        generator and silently got empty/garbage results. Now generate()
+        itself has no yield: stream=True returns _generate_streaming()
+        (a generator), stream=False runs _generate_collecting() and
+        returns its string directly, matching ContinuumInference.generate.
         """
         if self.tokenizer is None:
             raise ValueError("Tokenizer required")
@@ -501,39 +520,82 @@ class ContinuumSpeculativeDecoder:
         target_fwd = self.target_engine._compiled_forward or self.target_engine.model.forward
 
         # Prefill: process prompt through target model (sets correct target state)
-        result = target_fwd(
-            prompt_tensor,
-            self.target_engine.glt_states,
-            self.target_engine.window_caches,
-            core_max_loops=self.target_engine.core_max_loops,
-            pmb_readouts=self.target_engine.pmb_readouts,
-        )
-        self.target_engine.glt_states = result["glt_states"]
-        self.target_engine.window_caches = result["window_caches"]
-        self.target_engine.pmb_readouts = result.get("pmb_readouts", self.target_engine.pmb_readouts)
+        # ⚡ FIX (reproduced): run the prefill under no_grad (NOT
+        # inference_mode) and normalize the returned state to fresh
+        # non-inference tensors. inference_mode tensors saved for backward
+        # later crash generation with 'Inference tensors cannot be saved
+        # for backward' — the classic reason streamed speculative decode
+        # died on first use while non-stream mode limped along.
+        with torch.no_grad():
+            result = target_fwd(
+                prompt_tensor,
+                self.target_engine.glt_states,
+                self.target_engine.window_caches,
+                core_max_loops=self.target_engine.core_max_loops,
+                pmb_readouts=self.target_engine.pmb_readouts,
+            )
+            self.target_engine.glt_states = result["glt_states"]
+            self.target_engine.window_caches = result["window_caches"]
+            self.target_engine.pmb_readouts = result.get("pmb_readouts", self.target_engine.pmb_readouts)
 
-        # Also prefill draft — capture its last logits for first draft step
-        draft_result = draft_fwd(
-            prompt_tensor,
-            self.draft_engine.glt_states,
-            self.draft_engine.window_caches,
-            core_max_loops=self.draft_engine.core_max_loops,
-            pmb_readouts=self.draft_engine.pmb_readouts,
-        )
-        self.draft_engine.glt_states = draft_result["glt_states"]
-        self.draft_engine.window_caches = draft_result["window_caches"]
-        self.draft_engine.pmb_readouts = draft_result.get("pmb_readouts", self.draft_engine.pmb_readouts)
-        self._draft_next_logits = draft_result["logits"][:, -1, :]  # Store for first draft step!
+            # Also prefill draft — capture its last logits for first draft step
+            draft_result = draft_fwd(
+                prompt_tensor,
+                self.draft_engine.glt_states,
+                self.draft_engine.window_caches,
+                core_max_loops=self.draft_engine.core_max_loops,
+                pmb_readouts=self.draft_engine.pmb_readouts,
+            )
+            self.draft_engine.glt_states = draft_result["glt_states"]
+            self.draft_engine.window_caches = draft_result["window_caches"]
+            self.draft_engine.pmb_readouts = draft_result.get("pmb_readouts", self.draft_engine.pmb_readouts)
+            self._draft_next_logits = draft_result["logits"][:, -1, :].detach().clone()  # Store for first draft step!
+
+        # Normalize state to plain tensors (outside any inference context).
+        self.target_engine.glt_states = [
+            s.detach().clone() if s is not None else None
+            for s in (self.target_engine.glt_states or [])
+        ]
+        self.target_engine.window_caches = [
+            (wk.detach().clone(), wv.detach().clone())
+            for wk, wv in (self.target_engine.window_caches or [])
+        ]
+        self.draft_engine.glt_states = [
+            s.detach().clone() if s is not None else None
+            for s in (self.draft_engine.glt_states or [])
+        ]
+        self.draft_engine.window_caches = [
+            (wk.detach().clone(), wv.detach().clone())
+            for wk, wv in (self.draft_engine.window_caches or [])
+        ]
 
         # Get next logits from target after prefill
         generated_buf = torch.full((max_new_tokens,), -1, dtype=torch.long, device=self.device)
-        vocab_size = self.target_engine.model.config.vocab_size
         eos_id = self.target_engine.model.config.eos_token_id
+        if stream:
+            return self._generate_streaming(
+                generated_buf, eos_id, max_new_tokens,
+                temperature, top_k, top_p, repetition_penalty)
+        with torch.inference_mode():
+            return self._generate_collecting(
+                generated_buf, eos_id, max_new_tokens,
+                temperature, top_k, top_p, repetition_penalty)
+
+    def _generate_streaming(self, generated_buf, eos_id, max_new_tokens,
+                            temperature, top_k, top_p, repetition_penalty):
+        """Streaming speculative generation (generator).
+
+        ⚡ FIX (reproduced): no @torch.inference_mode() here. On a generator
+        function the decorator only wraps generator creation, so state
+        created in the caller (even pure no_grad) interacts badly: the
+        FIRST iteration ran outside the wrapper context and reused
+        inference-context tensors, crashing mid-decode. The generator body
+        runs under plain no_grad instead; prefill state is already
+        normalized to plain tensors by generate().
+        """
         actual_count = 0
         total_steps = 0
-
-        if stream:
-            # Streaming mode: yield tokens as they're generated
+        with torch.no_grad():
             while actual_count < max_new_tokens:
                 total_steps += 1
 
@@ -579,53 +641,62 @@ class ContinuumSpeculativeDecoder:
 
                 if actual_count >= max_new_tokens or generated_buf[actual_count - 1] == eos_id:
                     break
-        else:
-            # Non-streaming mode: collect all tokens
-            while actual_count < max_new_tokens:
-                total_steps += 1
 
-                # Step 1: Draft K tokens
-                draft_tokens = self._draft_tokens(
-                    self.target_engine.glt_states,
-                    self.target_engine.window_caches,
-                    temperature, top_k, top_p,
-                    generated_buf[:actual_count],
-                    num_drafts=self.num_draft_tokens,
-                    repetition_penalty=repetition_penalty,
-                )
+    def _generate_collecting(self, generated_buf, eos_id, max_new_tokens,
+                             temperature, top_k, top_p, repetition_penalty):
+        """Non-streaming speculative generation: returns the decoded string.
 
-                if not draft_tokens:
+        Split out of generate() (see the ⚡ note there): keeping `yield` and
+        `return string` in one function made generate() a generator, so
+        stream=False never returned a string.
+        """
+        actual_count = 0
+        total_steps = 0
+        while actual_count < max_new_tokens:
+            total_steps += 1
+
+            # Step 1: Draft K tokens
+            draft_tokens = self._draft_tokens(
+                self.target_engine.glt_states,
+                self.target_engine.window_caches,
+                temperature, top_k, top_p,
+                generated_buf[:actual_count],
+                num_drafts=self.num_draft_tokens,
+                repetition_penalty=repetition_penalty,
+            )
+
+            if not draft_tokens:
+                break
+
+            self.total_draft_tokens += len(draft_tokens)
+
+            # Step 2: Verify
+            accepted_tokens, new_states = self._verify_tokens(
+                draft_tokens,
+                self.target_engine.glt_states,
+                self.target_engine.window_caches,
+                temperature, top_k, top_p, repetition_penalty,
+                generated_buf[:actual_count],
+            )
+
+            self.total_accepted_tokens += len(accepted_tokens)
+
+            # Step 3: Accept
+            for token_id in accepted_tokens:
+                if actual_count >= max_new_tokens:
+                    break
+                generated_buf[actual_count] = token_id
+                actual_count += 1
+                if token_id == eos_id:
                     break
 
-                self.total_draft_tokens += len(draft_tokens)
+            self.target_engine.glt_states = new_states[0]
+            self.target_engine.window_caches = new_states[1]
 
-                # Step 2: Verify
-                accepted_tokens, new_states = self._verify_tokens(
-                    draft_tokens,
-                    self.target_engine.glt_states,
-                    self.target_engine.window_caches,
-                    temperature, top_k, top_p, repetition_penalty,
-                    generated_buf[:actual_count],
-                )
+            if actual_count >= max_new_tokens or generated_buf[actual_count - 1] == eos_id:
+                break
 
-                self.total_accepted_tokens += len(accepted_tokens)
-
-                # Step 3: Accept
-                for token_id in accepted_tokens:
-                    if actual_count >= max_new_tokens:
-                        break
-                    generated_buf[actual_count] = token_id
-                    actual_count += 1
-                    if token_id == eos_id:
-                        break
-
-                self.target_engine.glt_states = new_states[0]
-                self.target_engine.window_caches = new_states[1]
-
-                if actual_count >= max_new_tokens or generated_buf[actual_count - 1] == eos_id:
-                    break
-
-            return self.tokenizer.decode(generated_buf[:actual_count].tolist())
+        return self.tokenizer.decode(generated_buf[:actual_count].tolist())
 
     def _draft_tokens(
         self,

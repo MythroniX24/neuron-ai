@@ -239,11 +239,16 @@ class AnchorAttention(nn.Module):
         if fmt == "int8":
             _cached = getattr(self, "_fused_kv_quant_cache", None)
             _wdev = getattr(getattr(self.W_qkv, "weight_int8", None), "device", None)
-            # Dequantized weight is always FP32 (int8.float() * scale.float()),
-            # so dtype never changes under us; device move is the only stale
-            # case here. A full .to() also fires _apply -> invalidate (below).
-            if _cached is None or (_wdev is not None and _cached.device != _wdev):
+            # ⚡ FIX (reproduced): the fused cache dtype must follow the
+            # static_anchors dtype. After .to(torch.float16) a device-only
+            # check reused the old FP32 fused weight -> F.linear(static,
+            # fused) 'Half != float' crash. Rebuild when dtype differs too.
+            _want_dtype = self.static_anchors.dtype
+            if (_cached is None
+                    or (_wdev is not None and _cached.device != _wdev)
+                    or _cached.dtype != _want_dtype):
                 w = self.W_qkv._dequantize()
+                w = w.to(device=self.static_anchors.device, dtype=_want_dtype)
                 self._fused_kv_quant_cache = torch.cat([
                     w[self.q_dim:self.q_dim + self.kv_dim],
                     w[self.q_dim + self.kv_dim:self.q_dim + 2 * self.kv_dim]
@@ -260,10 +265,15 @@ class AnchorAttention(nn.Module):
                 ], dim=0)
             return self._fused_kv_quant_cache
 
+        # ⚡ FIX (reproduced): same dtype rule for the FP32 fused cache.
+        # _fused_kv_weight is a plain attribute, NOT a buffer, so .to()
+        # leaves it stale even when _apply fires (e.g. buffers loaded by
+        # load_state_dict after a dtype move). Rebuild on dtype mismatch.
         ver = self.W_qkv.weight._version
         _wdev = getattr(self.W_qkv.weight, "device", None)
-        if (self._fused_kv_weight is None or self._fused_kv_version != ver or
-                (_wdev is not None and self._fused_kv_weight.device != _wdev)):
+        if (self._fused_kv_weight is None or self._fused_kv_version != ver
+                or (_wdev is not None and self._fused_kv_weight.device != _wdev)
+                or self._fused_kv_weight.dtype != self.W_qkv.weight.dtype):
             # ⚡ Keep autograd tracking (NO .data!) — gradients must flow through window cache
             w = self.W_qkv.weight
             self._fused_kv_weight = torch.cat([
@@ -281,13 +291,21 @@ class AnchorAttention(nn.Module):
         """
         fmt = getattr(self, "_w_qkv_format", "linear")
         if fmt == "int8":
+            # ⚡ FIX (reproduced): dequantized weight is always FP32, but after
+            # .to(torch.float16) the static_anchors parameter is Half, so
+            # F.linear(static_anchors, W_k_w) crashed 'Half != float'. Match
+            # the dequantized weight to the anchor dtype/device instead.
             weight = self.W_qkv.weight_int8.float() * self.W_qkv.scale.float()
+            weight = weight.to(device=self.static_anchors.device,
+                               dtype=self.static_anchors.dtype)
             return (
                 weight[self.q_dim:self.q_dim + self.kv_dim],
                 weight[self.q_dim + self.kv_dim:self.q_dim + 2 * self.kv_dim],
             )
         elif fmt in ("int4", "quantized"):
             weight = self.W_qkv._dequantize()
+            weight = weight.to(device=self.static_anchors.device,
+                               dtype=self.static_anchors.dtype)
             return (
                 weight[self.q_dim:self.q_dim + self.kv_dim],
                 weight[self.q_dim + self.kv_dim:self.q_dim + 2 * self.kv_dim],
