@@ -187,6 +187,21 @@ def get_tulu_data(max_samples: Optional[int] = None) -> List[Dict]:
 # classes/functions, which are NOT picklable -> "Can't get local object" error.
 
 
+def seed_worker(worker_id):
+    """DataLoader worker_init_fn: reproducible shuffling across workers.
+
+    ⚡ FIX: notebook cells defined this inside the notebook (__main__), so spawn
+    workers could not unpickle it (AttributeError: Can't get attribute
+    'seed_worker' on <module '__main__'>). Module-level -> picklable.
+    """
+    import random
+    import numpy as np
+    import torch
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
 def bucket_collate_fn(batch):
     """Collate a batch of (input_ids, labels) tensors into a dict."""
     import torch

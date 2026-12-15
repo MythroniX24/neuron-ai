@@ -550,6 +550,14 @@ class ContinuumTrainer:
                 self.scaler.update()
             else:
                 self.optimizer.step()
+            # ⚡ CRITICAL FIX: fused AdamW (CUDA) updates weights in place without
+            # bumping W_qkv.weight._version, so AnchorAttention's cached fused K/V
+            # weight stayed frozen at its initial value for the whole run. Clear
+            # the derived caches now so training, validation, reload and decode
+            # all use the same trained K/V projection.
+            _invalidate = getattr(self.raw_model, "invalidate_weight_caches", None)
+            if _invalidate is not None:
+                _invalidate()
             # ⚡ NOTE: scheduler.step() is called at the TOP of this block (in the
             # warmup/cosine section). Do NOT call it again here — double-stepping
             # the scheduler caused cosine decay to complete 2x too fast, hurting

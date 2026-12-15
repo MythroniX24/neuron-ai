@@ -183,10 +183,34 @@ class AnchorAttention(nn.Module):
         self._cached_static_k = None
         self._cached_static_v = None
 
+    def invalidate_weight_cache(self):
+        """Drop cached K/V-derived tensors so the next forward rebuilds them.
+
+        ⚡ CRITICAL FIX: the fused KV cache was keyed only on W_qkv.weight._version.
+        The fused AdamW optimizer (used on CUDA) updates parameters in place WITHOUT
+        bumping _version, so the cached K/V weight stayed at its INITIAL value for
+        the whole run: training/validation saw frozen K/V projections while reload
+        (and sequential decode) used the trained W_qkv — the saved model scored near
+        chance. The trainer now calls this after every optimizer step.
+        """
+        self._fused_kv_weight = None
+        self._fused_kv_version = -1
+        self._fused_kv_quant_cache = None
+        self._cached_static_k = None
+        self._cached_static_v = None
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        """Clear derived caches whenever weights are loaded (load_state_dict may
+        copy into .data without bumping _version)."""
+        self.invalidate_weight_cache()
+        return super()._load_from_state_dict(*args, **kwargs)
+
     def _get_fused_kv_weight(self):
-        """Return pre-concatenated K+V weight, refreshing only when W_qkv was modified.
+        """Return pre-concatenated K+V weight, refreshed when W_qkv changes.
         
-        Uses _version (PyTorch's inplace mutation counter) to detect optimizer updates.
+        Uses _version (PyTorch's inplace mutation counter) and explicit invalidation
+        (trainer calls invalidate_weight_cache() after every optimizer step, since
+        fused AdamW does not bump _version).
         Rebuilds via torch.cat only when stale — eliminates per-forward torch.cat overhead.
 
         ⚡ FIX: QuantizedLinear replaces W_qkv during INT8 inference and has NO .weight

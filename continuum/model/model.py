@@ -818,6 +818,21 @@ class ContinuumModel(nn.Module):
         return x, glt_states, window_caches
 
 
+    def invalidate_weight_caches(self):
+        """Clear every anchor mixer's cached K/V-derived tensors.
+
+        Must run after an optimizer step that updates W_qkv in place without
+        bumping its _version (fused AdamW on CUDA), or training keeps using the
+        step-0 K/V projection while the saved/reloaded model uses the trained one.
+        """
+        for block in (list(self.perception_blocks) +
+                      list(self.core_blocks) +
+                      list(self.output_blocks)):
+            mixer = getattr(block, "mixer", None)
+            inv = getattr(mixer, "invalidate_weight_cache", None)
+            if inv is not None:
+                inv()
+
     def _get_pmb_readouts(self, x: torch.Tensor) -> torch.Tensor:
         """Fetch PMB readouts using the current hidden state as query.
 
