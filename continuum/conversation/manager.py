@@ -133,10 +133,7 @@ class ConversationManager:
             and len(getattr(self.engine, "conversation_tokens", [])) > 0
         )
         if has_active_state:
-            prompt = (
-                f"{ChatTemplate.USER_TOKEN}\n{message}\n{ChatTemplate.END_TOKEN}\n"
-                f"{ChatTemplate.ASSISTANT_TOKEN}\n"
-            )
+            prompt = self._next_turn_prompt(message)
         else:
             prompt = self.conversation.get_prompt(add_generation_prompt=True)
         
@@ -185,10 +182,7 @@ class ConversationManager:
             and len(getattr(self.engine, "conversation_tokens", [])) > 0
         )
         if has_active_state:
-            prompt = (
-                f"{ChatTemplate.USER_TOKEN}\n{message}\n{ChatTemplate.END_TOKEN}\n"
-                f"{ChatTemplate.ASSISTANT_TOKEN}\n"
-            )
+            prompt = self._next_turn_prompt(message)
         else:
             prompt = self.conversation.get_prompt(add_generation_prompt=True)
         
@@ -211,6 +205,20 @@ class ConversationManager:
         parsed = self.conversation.template.parse_response(full_response)
         self.conversation.add_assistant_message(parsed)
     
+    @staticmethod
+    def _next_turn_prompt(message: str) -> str:
+        """Prompt for a follow-up turn when the engine holds the state.
+
+        ⚡ FIX (train/inference mismatch): ChatTemplate joins turns with a
+        newline, so training text is `<|end|>\n<|user|>\n...`. The old
+        follow-up prompt started directly at `<|user|>`, so every turn after
+        the first was missing the separator newline the model was trained on.
+        """
+        return (
+            f"\n{ChatTemplate.USER_TOKEN}\n{message}\n{ChatTemplate.END_TOKEN}\n"
+            f"{ChatTemplate.ASSISTANT_TOKEN}\n"
+        )
+
     def new_conversation(self, system_prompt: Optional[str] = None):
         """Start a new conversation, resetting state."""
         if system_prompt:

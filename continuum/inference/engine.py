@@ -1303,7 +1303,18 @@ class ContinuumInference:
             # the literal '<|end|>' TEXT (a fixed BPE token sequence), not the
             # <eos> special id — without this check generation ran past the
             # turn boundary and emitted the next turn's template markers.
-            if self._hit_stop_sequence(self.conversation_tokens):
+            # ⚡ FIX (multi-turn state): the last marker token is still part
+            # of the training text. Advance the recurrent state past it
+            # before stopping, so the next turn continues from the state the
+            # model was trained to expect.
+            stopped_on_marker = self._hit_stop_sequence(self.conversation_tokens)
+            if stopped_on_marker:
+                result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
+                                    core_max_loops=self.core_max_loops,
+                                    pmb_readouts=self.pmb_readouts)
+                self.glt_states = result["glt_states"]
+                self.window_caches = result["window_caches"]
+                self.pmb_readouts = result.get("pmb_readouts", self.pmb_readouts)
                 break
 
             # Forward next single token through compiled model
@@ -1408,6 +1419,15 @@ class ContinuumInference:
             if token_id_val == eos_id:
                 break
             if self._hit_stop_sequence(self.conversation_tokens):
+                # ⚡ FIX (multi-turn state): advance the recurrent state past
+                # the final marker token (same as _generate_text) so the next
+                # turn starts from the state the model was trained on.
+                result = forward_fn(next_token_tensor, self.glt_states, self.window_caches,
+                                    core_max_loops=self.core_max_loops,
+                                    pmb_readouts=self.pmb_readouts)
+                self.glt_states = result["glt_states"]
+                self.window_caches = result["window_caches"]
+                self.pmb_readouts = result.get("pmb_readouts", self.pmb_readouts)
                 break
 
             # Yield token text (user sees every token)
