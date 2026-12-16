@@ -283,6 +283,44 @@ class AnchorAttention(nn.Module):
             self._fused_kv_version = ver
         return self._fused_kv_weight
 
+    def _project_wqkv_rows(self, x_norm: torch.Tensor, row_start: int, row_end: int) -> torch.Tensor:
+        """Project x_norm through rows [row_start:row_end] of W_qkv.
+
+        ⚡ SPEED: W_qkv packs Q, K and V into one weight matrix, and every call
+        site needs only one of the three parts. Multiplying only the needed
+        rows computes the same values with less work (Q alone: a third of the
+        matmul; K+V only: two thirds). Quantized layers (INT8/INT4) keep the
+        full layer call so their dequantization path is unchanged.
+        """
+        if self._w_qkv_format == "linear":
+            return F.linear(x_norm, self.W_qkv.weight[row_start:row_end])
+        return self.W_qkv(x_norm)[..., row_start:row_end]
+
+    def _project_q(self, x_norm: torch.Tensor) -> torch.Tensor:
+        """Project Q only from W_qkv. Returns [B, L, q_dim] / [B, q_dim]."""
+        return self._project_wqkv_rows(x_norm, 0, self.q_dim)
+
+    def _project_kv(self, x_norm: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project K and V only from W_qkv, shaped [B, L, n_kv_heads, head_dim].
+
+        Accepts x_norm of shape [B, d_model] or [B, L, d_model].
+        """
+        kv = self._project_wqkv_rows(
+            x_norm, self.q_dim, self.q_dim + 2 * self.kv_dim
+        )
+        k_flat, v_flat = kv.split([self.kv_dim, self.kv_dim], dim=-1)
+        if x_norm.dim() == 2:
+            B = x_norm.shape[0]
+            return (
+                k_flat.view(B, 1, self.n_kv_heads, self.head_dim),
+                v_flat.view(B, 1, self.n_kv_heads, self.head_dim),
+            )
+        B, L = x_norm.shape[0], x_norm.shape[1]
+        return (
+            k_flat.view(B, L, self.n_kv_heads, self.head_dim),
+            v_flat.view(B, L, self.n_kv_heads, self.head_dim),
+        )
+
     def _get_kv_weights(self):
         """Extract K and V weight matrices from fused W_qkv.
         
@@ -425,12 +463,11 @@ class AnchorAttention(nn.Module):
 
         B, L, _ = x_norm.shape
 
-        # ⚡ Phase 5: Fused QKV — single matmul, then split
-        qkv = self.W_qkv(x_norm)  # [B, L, q_dim + 2*kv_dim]
-        q, k, v = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-        q = q.view(B, L, self.n_heads, self.head_dim)
-        k = k.view(B, L, self.n_kv_heads, self.head_dim)
-        v = v.view(B, L, self.n_kv_heads, self.head_dim)
+        # ⚡ SPEED: only Q is needed here — callers pass the window K/V, which
+        # were built from the same W_qkv by update_window_cache or by the
+        # parallel anchor branch. The old code projected Q+K+V and discarded
+        # K and V. Multiplying only the Q rows keeps the values identical.
+        q = self._project_q(x_norm).view(B, L, self.n_heads, self.head_dim)
 
         # Build key/value set: anchors (static + PMB) + window
         # ⚡ Phase 1: Use precomputed static K/V cache (refreshed once per forward pass)
@@ -649,11 +686,9 @@ class AnchorAttention(nn.Module):
         x_norm = self.norm(x)
         B = x.shape[0]
 
-        # ⚡ Phase 5: Fused QKV — single matmul, then split
-        qkv = self.W_qkv(x_norm)
-        _, k_flat, v_flat = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-        new_k = k_flat.view(B, 1, self.n_kv_heads, self.head_dim)
-        new_v = v_flat.view(B, 1, self.n_kv_heads, self.head_dim)
+        # ⚡ SPEED: the cache needs K and V only (Q is not stored here), so
+        # project just the K/V rows of W_qkv. Same values, less work.
+        new_k, new_v = self._project_kv(x_norm)
 
         # Shift window left, append new token
         # Note: torch.roll + in-place was tried but causes autograd version issues

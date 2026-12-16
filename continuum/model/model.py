@@ -789,10 +789,17 @@ class ContinuumModel(nn.Module):
                 ws = block.mixer.window_size
 
                 x_norm_full = block.mixer.norm(x)  # [B, L, d_model]
-                kv_all = F.linear(x_norm_full, block.mixer._get_fused_kv_weight())  # [B, L, 2*kv_dim]
-                ck, cv = kv_all.split([block.mixer.kv_dim, block.mixer.kv_dim], dim=-1)
-                cur_k = ck.view(B, L, n_kv, hd)
-                cur_v = cv.view(B, L, n_kv, hd)
+                # ⚡ SPEED: for a plain linear W_qkv, project only the K+V rows
+                # directly (identical values to slicing the fused K/V weight,
+                # without building the concatenated buffer). Quantized layers
+                # keep the fused dequantized path.
+                if getattr(block.mixer, "_w_qkv_format", "linear") == "linear":
+                    cur_k, cur_v = block.mixer._project_kv(x_norm_full)
+                else:
+                    kv_all = F.linear(x_norm_full, block.mixer._get_fused_kv_weight())  # [B, L, 2*kv_dim]
+                    ck, cv = kv_all.split([block.mixer.kv_dim, block.mixer.kv_dim], dim=-1)
+                    cur_k = ck.view(B, L, n_kv, hd)
+                    cur_v = cv.view(B, L, n_kv, hd)
 
                 # Attention over anchors + current chunk (causal within chunk).
                 # NOTE: K/V are intentionally NOT left-padded here — the causal
