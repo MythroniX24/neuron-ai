@@ -383,16 +383,11 @@ class ContinuumTrainer:
         # ⚡ Phase 5: Determine optimizer step boundary first (used by LR warmup and logging)
         is_optimizer_step = accumulation_step == total_accumulation_steps
 
-        # ⚡ FIX: Use optimizer step count (not micro-step count) for warmup
-        # With grad_accum=2, global_step increments 2x per optimizer step.
-        # Using global_step made warmup complete 2x too fast → unstable early training.
-        if is_optimizer_step:
-            self._optimizer_step_count += 1
-            self._warmup_lr(self._optimizer_step_count)
-            # ⚡ FIX: Apply cosine annealing AFTER warmup (scheduler was NEVER created!)
-            # Without this, LR stayed flat at base_lr after warmup → worse convergence.
-            if self.scheduler is not None and self._optimizer_step_count > self.warmup_steps:
-                self.scheduler.step()
+        # ⚡ FIX (skipped steps): the optimizer-step counter, warmup and cosine
+        # scheduler are advanced inside the optimizer-step block below, only
+        # when the weights really update. Previously they ran here, before the
+        # NaN/empty checks, so a skipped final micro-batch moved the LR
+        # schedule forward with no optimizer step.
 
         # ⚡ FIX (curriculum window): the sequence-length curriculum used to
         # cut each sample from the RIGHT ([:, :L]). Chat samples carry the
@@ -428,7 +423,7 @@ class ContinuumTrainer:
             adl_step = (
                 self.adl_train_every > 0
                 and is_optimizer_step
-                and self._optimizer_step_count % self.adl_train_every == 0
+                and (self._optimizer_step_count + 1) % self.adl_train_every == 0
             )
             loops = None if adl_step else 1
             if self.is_ddp:
@@ -541,6 +536,12 @@ class ContinuumTrainer:
 
         # Only clip and step at END of accumulation
         if is_optimizer_step:
+            # ⚡ FIX: count this optimizer step and advance the LR schedule now
+            # that the step is certain to run (see the note at the top).
+            self._optimizer_step_count += 1
+            self._warmup_lr(self._optimizer_step_count)
+            if self.scheduler is not None and self._optimizer_step_count > self.warmup_steps:
+                self.scheduler.step()
             # ⚡ AMP: Unscale gradients before clipping
             if self.scaler is not None:
                 self.scaler.unscale_(self.optimizer)
@@ -768,8 +769,12 @@ class ContinuumTrainer:
             grad_accum_steps: Number of batches to accumulate gradients over
         """
         total_steps = len(train_loader) * num_epochs
-        # ⚡ FIX: Calculate optimizer steps (accounting for gradient accumulation)
-        self._total_optimizer_steps = max(1, total_steps // grad_accum_steps)
+        # ⚡ FIX: Count optimizer steps exactly, including the flushed partial
+        # accumulation group at the end of each epoch (train() steps once per
+        # group even when len(train_loader) is not a multiple of grad_accum).
+        # Floor division undercounted the cosine schedule's horizon.
+        steps_per_epoch = math.ceil(len(train_loader) / max(1, grad_accum_steps))
+        self._total_optimizer_steps = max(1, steps_per_epoch * num_epochs)
 
         # ⚡ FIX: cap warmup at 25% of the run. The Kaggle config asks for
         # warmup_steps=500 on a ~1080-optimizer-step run — 46% of the whole

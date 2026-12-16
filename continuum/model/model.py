@@ -1052,7 +1052,9 @@ class ContinuumModel(nn.Module):
                 pmb_readouts, state_offset=core_state_start,
                 window_offset=core_window_start,
             )
-            total_loops = 0
+            # One core pass per token; report it as 1.0 loop like the
+            # sequential 1-loop path does (was reported as 0.0).
+            total_loops = seq_len
             total_ponder = torch.tensor(0.0, device=device)
         else:
             total_loops = 0
