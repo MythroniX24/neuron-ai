@@ -16,16 +16,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 from flask import Flask, render_template, request, Response, jsonify, stream_with_context
 from flask_cors import CORS
 
-from continuum.conversation.template import ChatTemplate
+from continuum.conversation.template import ChatTemplate, DEFAULT_SYSTEM_PROMPT
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 CORS(app)
 
-# System prompt used when formatting a fresh conversation.
-_SYSTEM_PROMPT = (
-    "You are Continuum, a helpful, harmless, and honest AI assistant. "
-    "You respond concisely and accurately."
-)
+# System prompt used when formatting a fresh conversation. Shared with the
+# training data so the first turn always matches what the model saw.
+_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 # Lazy-loaded model
 _inference_engine = None
@@ -98,8 +96,10 @@ def _format_chat_prompt(message: str, engine) -> str:
         and len(getattr(engine, "conversation_tokens", [])) > 0
     )
     if has_active_state:
+        # ⚡ FIX: training joins turns with a newline (`<|end|>\n<|user|>`), so
+        # a follow-up turn must start with '\n' (same as ConversationManager).
         return (
-            f"{ChatTemplate.USER_TOKEN}\n{message}\n{ChatTemplate.END_TOKEN}\n"
+            f"\n{ChatTemplate.USER_TOKEN}\n{message}\n{ChatTemplate.END_TOKEN}\n"
             f"{ChatTemplate.ASSISTANT_TOKEN}\n"
         )
     return (
@@ -242,8 +242,10 @@ def chat():
         # Demo mode
         response_text = _demo_response(message)
     else:
-        prompt = _format_chat_prompt(message, engine)
         with _engine_lock:
+            # Prompt depends on the engine's conversation state — build it
+            # under the same lock as generation so two requests cannot race.
+            prompt = _format_chat_prompt(message, engine)
             response_text = engine.generate(
                 prompt,
                 max_new_tokens=max_tokens,
@@ -287,8 +289,8 @@ def chat_stream():
                 time.sleep(0.05)
             yield f"data: {json.dumps({'token': '', 'done': True})}\n\n"
         else:
-            prompt = _format_chat_prompt(message, engine)
             with _engine_lock:
+                prompt = _format_chat_prompt(message, engine)
                 for token in engine.generate(
                     prompt,
                     max_new_tokens=max_tokens,
