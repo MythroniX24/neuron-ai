@@ -330,10 +330,19 @@ def _glt_scan_einsum_with_state(
     # only ever consumed through `scores` in the readout. Bit-identical.
     scores = scores * ge.to(scores.dtype)
 
+    # ⚡ FIX (FP16 AMP precision): compute the decay product in FP32, then
+    # cast the finished decay tensor back to the input dtype. Under autocast
+    # gamma arrives in FP16. An FP16 cumprod underflows to 0 after ~16-20
+    # steps (0.5^20 is below the FP16 normal minimum), so on a T4 the GLT
+    # recurrence could not carry information past a few dozen tokens, while
+    # FP32 decode kept the whole decay. Same recurrence, full precision.
+    gamma_decay = gamma.float() if gamma.dtype != torch.float32 else gamma
+
     # Scalar 1.0 instead of torch.ones_like(g) — avoids materialising a full
     # [B, 1, L, D] tensor just to fill it with ones.
-    M = torch.where(after.view(1, L, L, 1), gamma.unsqueeze(1), 1.0)
-    R = M.cumprod(dim=2)  # [B, L, L, D]
+    M = torch.where(after.view(1, L, L, 1), gamma_decay.unsqueeze(1), 1.0)
+    R = M.cumprod(dim=2)  # [B, L, L, D] (FP32)
+    R = R.to(scores.dtype)  # decay values guarded; multiply in compute dtype
 
     # h[b,t,d] = Σ_j (iota_j ⊙ k_j)[b,j,d] · R[b,j,t,d] · scores[b,j,t]
     term = R * scores.unsqueeze(-1) * (k * iota).unsqueeze(2)  # [B, L, L, D]
@@ -341,7 +350,7 @@ def _glt_scan_einsum_with_state(
 
     # Final recurrent state: S_L = Σ_j R[:,j,L,:] ⊙ iota_j ⊙ (k_j ⊗ v_j)
     RL = R[:, :, -1, :]  # [B, L, D] — decay from position j+1..L
-    final_state = torch.einsum("bld,ble->bde", RL * iota * k, v)  # [B, D, D]
+    final_state = torch.einsum("bld,ble->bde", RL * (iota * k).to(R.dtype), v)  # [B, D, D]
 
     if initial_state is not None:
         # S_0 term: P_t ⊙ (S_0 @ q_t), P_t = Π_{m<=t} gamma_m (fp32 cumprod;
