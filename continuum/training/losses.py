@@ -34,6 +34,7 @@ class ContinuumLoss(nn.Module):
         ponder_weight: float = 0.01,
         sparsity_weight: float = 0.001,
         memory_weight: float = 0.1,
+        label_smoothing: float = 0.0,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -44,11 +45,16 @@ class ContinuumLoss(nn.Module):
         self.sparsity_weight = sparsity_weight
         self.memory_weight = memory_weight
 
-        # Base cross-entropy with label smoothing for better calibration
-        # ⚡ Phase 15: label_smoothing=0.1 is standard in Llama/GPT-3.
-        # Improves generalization, calibration, and final model quality.
-        # Does NOT slow training — it's a single fused kernel in PyTorch.
-        self.ce_loss = nn.CrossEntropyLoss(ignore_index=-100, label_smoothing=0.1)
+        # Base cross-entropy. ⚡ QUALITY FIX: label_smoothing was 0.1.
+        # That pushes 10% of the probability mass onto random tokens out of
+        # the 3834-token vocabulary. For a small model trained from scratch on
+        # ~60K examples this caps confidence and slows learning of exact
+        # answers. It also made the training objective differ from the plain
+        # CE used by validate() to pick the best checkpoint. GPT-3/Llama train
+        # with no label smoothing; keep it configurable but default to 0.0.
+        self.ce_loss = nn.CrossEntropyLoss(
+            ignore_index=-100, label_smoothing=label_smoothing
+        )
         self._pad_token_id = pad_token_id
 
         # ⚡ Phase 5: Pre-allocated zero tensors (avoid GPU sync on every step)
@@ -87,7 +93,12 @@ class ContinuumLoss(nn.Module):
         # so the whole step was discarded as "NaN/Inf loss" and a first epoch
         # could train on nothing at all. Return a graph-connected zero instead:
         # backward still works, the step is simply a no-op.
-        if not torch.any(targets != -100):
+        # ⚡ SPEED: build the supervised mask once and reuse its count. The old
+        # code ran torch.any(targets != -100) here AND (targets != -100).sum()
+        # at the end — two GPU syncs and two mask builds per micro-step.
+        sup_mask = targets != -100
+        n_supervised = int(sup_mask.sum())
+        if n_supervised == 0:
             zero = logits.sum() * 0.0
             return {
                 "total": zero,
@@ -137,7 +148,7 @@ class ContinuumLoss(nn.Module):
             "ponder": ponder,
             "sparsity": sparsity,
             "memory": memory,
-            "n_supervised": int((targets != -100).sum()),
+            "n_supervised": n_supervised,
         }
 
     def anneal_weights(self, step: int, total_steps: int):
