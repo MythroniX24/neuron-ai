@@ -670,7 +670,13 @@ class ContinuumTrainer:
             # the training distribution.
             with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
                 if self.use_parallel_forward:
-                    result = self.raw_model.forward_parallel(input_ids, core_max_loops=1)
+                    # ⚡ SPEED: reuse the compiled forward when torch.compile is
+                    # active (validation used to run eager even when training
+                    # was compiled). Same math, fewer Python/kernel launches.
+                    if self._fwd_val is not None:
+                        result = self._fwd_val(input_ids, core_max_loops=1)
+                    else:
+                        result = self.raw_model.forward_parallel(input_ids, core_max_loops=1)
                 else:
                     result = self.raw_model.forward(input_ids, core_max_loops=1)
                 logits = result["logits"]
@@ -847,13 +853,19 @@ class ContinuumTrainer:
                 # grad_accum_steps, those trailing micro-batches used to be
                 # thrown away (their gradients were zeroed by the next epoch's
                 # first micro-step), so their data never reached the weights.
+                # ⚡ FIX (gradient scale): the flushed group holds only
+                # `accum_idx` micro-batches, so divide its loss by that real
+                # count, not by the full grad_accum_steps. Before, the last
+                # group of every epoch produced gradients that were too small.
+                group_size = grad_accum_steps
                 if batch_idx == n_batches - 1 and accum_idx != grad_accum_steps:
+                    group_size = accum_idx
                     accum_idx = grad_accum_steps
                 metrics = self.train_step(
                     batch,
                     seq_len_curriculum=seq_len,
                     accumulation_step=accum_idx,
-                    total_accumulation_steps=grad_accum_steps,
+                    total_accumulation_steps=group_size,
                 )
                 # ⚡ FIX: NaN-skip steps return loss 0.0 sentinel — excluding them
                 # keeps epoch_loss an honest average instead of diluting with 0.0.
