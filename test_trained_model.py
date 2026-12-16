@@ -28,22 +28,9 @@ if not os.path.exists(CKPT_PATH):
 size_mb = os.path.getsize(CKPT_PATH) / (1024 * 1024)
 print(f'   ✅ Checkpoint found: {size_mb:.0f} MB')
 
-# 2. Create model
-print('\n2️⃣  Creating model...')
-from continuum.model.model import create_continuum_max
-model = create_continuum_max()
-print(f'   ✅ Model created: {model.num_params:,} parameters')
-
-# 3. Load trained weights
-print('\n3️⃣  Loading trained weights (on CPU)...')
-device = 'cpu'
-checkpoint = torch.load(CKPT_PATH, map_location=device, weights_only=False)
-model.load_state_dict(checkpoint['model_state_dict'])
-global_step = checkpoint.get('global_step', '?')
-print(f'   ✅ Weights loaded! (global_step={global_step})')
-
-# 4. Load tokenizer
-print('\n4️⃣  Loading tokenizer...')
+# 2. Load tokenizer first: the model vocabulary MUST match the tokenizer
+# (the Kaggle checkpoint uses the 3834-token tokenizer, not the 16000 default).
+print('\n2️⃣  Loading tokenizer...')
 from continuum.tokenizer.bpe import ContinuumTokenizer
 if os.path.exists(TOKENIZER_PATH):
     tokenizer = ContinuumTokenizer.load(TOKENIZER_PATH)
@@ -51,6 +38,20 @@ if os.path.exists(TOKENIZER_PATH):
 else:
     tokenizer = ContinuumTokenizer(vocab_size=16000)
     print(f'   ⚠️ Created fresh tokenizer: {tokenizer.vocab_size_actual} tokens')
+
+# 3. Create model sized to the tokenizer
+print('\n3️⃣  Creating model...')
+from continuum.model.model import create_continuum_max
+model = create_continuum_max(vocab_size=tokenizer.vocab_size_actual)
+print(f'   ✅ Model created: {model.num_params:,} parameters')
+
+# 4. Load trained weights
+print('\n4️⃣  Loading trained weights (on CPU)...')
+device = 'cpu'
+checkpoint = torch.load(CKPT_PATH, map_location=device, weights_only=False)
+model.load_state_dict(checkpoint['model_state_dict'])
+global_step = checkpoint.get('global_step', '?')
+print(f'   ✅ Weights loaded! (global_step={global_step})')
 
 # 5. Chat test
 print('\n5️⃣  Testing chat inference...')

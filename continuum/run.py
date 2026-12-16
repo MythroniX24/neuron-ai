@@ -180,7 +180,9 @@ def cmd_train(args):
     )
 
     print("Training complete!")
-    trainer.save_checkpoint(args.epochs, is_best=True)
+    # ⚡ FIX: do NOT save the last-epoch weights as "best". train() already
+    # saved best_model.pt for the epoch with the lowest validation loss;
+    # overwriting it here with the final epoch threw that best model away.
 
 
 def cmd_tokenize(args):
