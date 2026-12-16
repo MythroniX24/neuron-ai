@@ -536,6 +536,17 @@ class ConversationalDataset:
         print("📚 DOWNLOADING DATASETS")
         print("=" * 50)
         print()
+
+        # ⚡ SPEED: check the disk cache BEFORE downloading. The old code only
+        # checked after every dataset was fetched from HuggingFace (and then
+        # threw the download away), so a cached re-run still waited for the
+        # network before loading the cache.
+        if cache_path and os.path.exists(cache_path):
+            loaded = self.load(cache_path, self.tokenizer)
+            self.samples = loaded.samples
+            print(f"\n⚡ CACHE HIT — {len(self.samples)} samples from {cache_path}")
+            print("   (delete the file to force re-tokenization)")
+            return
         
         all_conversations = []
         remaining = max_samples
@@ -567,14 +578,6 @@ class ConversationalDataset:
             print("   Please check your internet connection.")
             return
         
-        # ⚡ Disk cache: skip re-tokenization entirely on re-runs
-        if cache_path and os.path.exists(cache_path):
-            loaded = self.load(cache_path, self.tokenizer)
-            self.samples = loaded.samples
-            print(f"\n⚡ CACHE HIT — {len(self.samples)} samples from {cache_path}")
-            print("   (delete the file to force re-tokenization)")
-            return
-
         print(f"\n📝 Tokenizing {len(all_conversations)} conversations...")
         workers = num_workers if num_workers is not None else min(4, os.cpu_count() or 1)
         conversations = [item["conversation"] for item in all_conversations]
