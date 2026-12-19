@@ -64,7 +64,7 @@ TIERS = {
 
 DEFAULTS = {
     "tier": "max",
-    "vocab_size": 3834,
+    "vocab_size": 3840,
     "epochs": 8,
     "batch_size": 16,
     "grad_accum": 4,
@@ -94,7 +94,7 @@ DEFAULTS = {
     "swa_last_epochs": 2,
     # ⚡ ADL: run a full adaptive-depth step every Nth optimizer step so the
     # halting head also trains. 0 = legacy fast path only.
-    "adl_train_every": 0,
+    "adl_train_every": 4,
 }
 
 
@@ -265,16 +265,20 @@ def ensure_dataset(cfg):
     cache = cfg.get("dataset_cache")
     if cache and os.path.exists(cache):
         return cache
-    if not cfg.get("jsonl"):
-        raise SystemExit(
-            "DDP needs a tokenized dataset cache or a --jsonl file. "
-            "Pass dataset_cache (fast) or jsonl (tokenized once, then cached)."
-        )
     tokenizer = ContinuumTokenizer.load(cfg["tokenizer"])
     ds = ConversationalDataset(tokenizer, max_seq_len=cfg.get("max_seq_len", 1024))
-    ds.load_from_jsonl(cfg["jsonl"], max_samples=cfg.get("max_samples"))
-    if not ds.samples:
-        raise SystemExit(f"No usable conversations in {cfg['jsonl']}")
+    if cfg.get("jsonl"):
+        ds.load_from_jsonl(cfg["jsonl"], max_samples=cfg.get("max_samples"))
+        if not ds.samples:
+            raise SystemExit(f"No usable conversations in {cfg['jsonl']}")
+    else:
+        # No cache and no jsonl: build the enhanced v4 mix directly.
+        ds.load_v4_mix(
+            target_total=cfg.get("target_total", 300000),
+            cache_path=None, include_hub=True,
+        )
+        if not ds.samples:
+            raise SystemExit("v4 data mix produced no usable conversations")
     if cache:
         ds.save(cache)
     return cache

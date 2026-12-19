@@ -138,45 +138,205 @@ def get_alpaca_data(max_samples: Optional[int] = None) -> List[Dict]:
 def get_tulu_data(max_samples: Optional[int] = None) -> List[Dict]:
     """
     Download Allen AI Tulu 2 dataset (mixture of instruction datasets).
+
+    Streaming: takes only up to `max_samples` rows so a failed or huge split
+    does not stall the whole v4 build.
     """
     try:
         from datasets import load_dataset
     except ImportError:
         raise ImportError("pip install datasets to download conversational datasets")
-    
-    print("Loading Allen AI Tulu 2...")
-    
+
+    take = max_samples or 10000
+    print(f"Loading Allen AI Tulu 2 (streaming, up to {take})...")
+
     try:
-        ds = load_dataset("allenai/tulu-2-dataset", split="train")
+        ds = load_dataset("allenai/tulu-2-dataset", split="train", streaming=True)
     except Exception as e:
         print(f"  ❌ Could not load Tulu 2: {e}")
         print("  Skipping Tulu 2 dataset.")
         return []
-    
+
     conversations = []
-    for item in ds:
-        messages = item.get("messages", [])
-        if not messages:
-            continue
-        
-        conv = []
-        for m in messages:
-            content = m.get("content", "") or ""
-            if not content:
+    try:
+        for item in ds:
+            messages = item.get("messages", [])
+            if not messages:
                 continue
-            conv.append({
-                "role": m.get("role", "user"),
-                "content": content,
-            })
-        
-        if len(conv) >= 2:
-            conversations.append({"conversation": conv})
-    
-    if max_samples:
-        conversations = conversations[:max_samples]
-    
+            conv = []
+            for m in messages:
+                content = m.get("content", "") or ""
+                if not content:
+                    continue
+                role = m.get("role", "user")
+                if role not in ("user", "assistant", "system", "tool"):
+                    continue
+                conv.append({"role": role, "content": content})
+            if len(conv) >= 2:
+                conversations.append({"conversation": conv})
+                if len(conversations) >= take:
+                    break
+    except Exception as e:
+        print(f"  ⚠️ Tulu 2 stream failed ({type(e).__name__}: {e})")
+        return conversations
+
     print(f"  Loaded {len(conversations)} conversations")
     return conversations
+
+
+def _stream_text(ds_name: str, split: str, take: int, mapper, config=None) -> List[Dict]:
+    """Best-effort streaming loader: take the first `take` rows and map them.
+
+    Streaming avoids downloading multi-GB datasets for a small subset. Any
+    network/schema error raises so the caller can skip this source cleanly.
+    """
+    if take <= 0:
+        return []
+    from datasets import load_dataset
+    kwargs = {"split": split, "streaming": True}
+    if config is not None:
+        ds = load_dataset(ds_name, config, **kwargs)
+    else:
+        ds = load_dataset(ds_name, **kwargs)
+    conversations = []
+    for item in ds:
+        conv = mapper(item)
+        if conv:
+            conversations.append({"conversation": conv})
+            if len(conversations) >= take:
+                break
+    return conversations
+
+
+
+def get_openorca_data(max_samples: Optional[int] = None) -> List[Dict]:
+    """OpenOrca instruction/chat subset (streaming, best-effort)."""
+    take = max_samples or 20000
+    print(f"Loading OpenOrca (streaming, up to {take})...")
+
+    def _map(item):
+        q = (item.get("question") or item.get("instruction") or "").strip()
+        r = (item.get("response") or item.get("output") or "").strip()
+        if not q or not r:
+            return None
+        return [
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": r},
+        ]
+
+    try:
+        out = _stream_text("Open-Orca/OpenOrca", "train", take, _map)
+    except Exception as e:
+        print(f"  ⚠️ OpenOrca failed ({type(e).__name__}: {e}). Skipping.")
+        return []
+    print(f"  Loaded {len(out)} OpenOrca conversations")
+    return out
+
+
+def get_ultrachat_data(max_samples: Optional[int] = None) -> List[Dict]:
+    """UltraChat 200K multi-turn chat subset (streaming, best-effort)."""
+    take = max_samples or 20000
+    print(f"Loading UltraChat (streaming, up to {take})...")
+
+    def _map(item):
+        msgs = item.get("messages") or item.get("conversation") or []
+        conv = []
+        for m in msgs:
+            role = (m.get("role") or "").strip().lower()
+            content = (m.get("content") or "").strip()
+            if not content:
+                continue
+            if role not in ("user", "assistant"):
+                continue
+            conv.append({"role": role, "content": content})
+        if len(conv) >= 2 and any(c["role"] == "assistant" for c in conv):
+            return conv
+        return None
+
+    try:
+        out = _stream_text("HuggingFaceH4/ultrachat_200k", "train_sft", take, _map)
+    except Exception as e:
+        print(f"  ⚠️ UltraChat failed ({type(e).__name__}: {e}). Skipping.")
+        return []
+    print(f"  Loaded {len(out)} UltraChat conversations")
+    return out
+
+
+def get_gsm8k_data(max_samples: Optional[int] = None) -> List[Dict]:
+    """GSM8K grade-school maths (streaming, best-effort)."""
+    take = max_samples or 3000
+    print(f"Loading GSM8K (streaming, up to {take})...")
+
+    def _map(item):
+        q = (item.get("question") or "").strip()
+        sol = (item.get("answer") or "").strip()
+        if not q or not sol:
+            return None
+        # Keep a short answer: the final number after '####' if present.
+        final = sol.split("####")[-1].strip() if "####" in sol else sol
+        final = final.replace(",", "")
+        return [
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": f"The answer is {final}."},
+        ]
+
+    try:
+        out = _stream_text("openai/gsm8k", "train", take, _map, config="main")
+    except Exception as e:
+        print(f"  ⚠️ GSM8K failed ({type(e).__name__}: {e}). Skipping.")
+        return []
+    print(f"  Loaded {len(out)} GSM8K conversations")
+    return out
+
+
+def get_metamath_data(max_samples: Optional[int] = None) -> List[Dict]:
+    """MetaMathQA maths subset (streaming, best-effort)."""
+    take = max_samples or 3000
+    print(f"Loading MetaMathQA (streaming, up to {take})...")
+
+    def _map(item):
+        q = (item.get("query") or "").strip()
+        r = (item.get("response") or "").strip()
+        if not q or not r:
+            return None
+        return [
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": r},
+        ]
+
+    try:
+        out = _stream_text("meta-math/MetaMathQA", "train", take, _map)
+    except Exception as e:
+        print(f"  ⚠️ MetaMathQA failed ({type(e).__name__}: {e}). Skipping.")
+        return []
+    print(f"  Loaded {len(out)} MetaMathQA conversations")
+    return out
+
+
+def get_codealpaca_data(max_samples: Optional[int] = None) -> List[Dict]:
+    """CodeAlpaca basic coding instructions (streaming, best-effort)."""
+    take = max_samples or 15000
+    print(f"Loading CodeAlpaca (streaming, up to {take})...")
+
+    def _map(item):
+        instruction = (item.get("instruction") or "").strip()
+        input_text = (item.get("input") or "").strip()
+        response = (item.get("output") or "").strip()
+        if not instruction or not response:
+            return None
+        user_msg = f"{instruction}\n\n{input_text}" if input_text else instruction
+        return [
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": response},
+        ]
+
+    try:
+        out = _stream_text("sahil2801/CodeAlpaca-20k", "train", take, _map)
+    except Exception as e:
+        print(f"  ⚠️ CodeAlpaca failed ({type(e).__name__}: {e}). Skipping.")
+        return []
+    print(f"  Loaded {len(out)} CodeAlpaca conversations")
+    return out
 
 
 # ============================================================================
@@ -662,6 +822,91 @@ class ConversationalDataset:
         print(f"\n✅ Dataset ready!")
         print(f"   → {len(self.samples)} training samples created")
     
+    def load_v4_mix(
+        self,
+        target_total: int = 300000,
+        cache_path: Optional[str] = None,
+        seed: int = 1234,
+        include_hub: bool = True,
+        num_workers: Optional[int] = None,
+    ):
+        """Build/load the enhanced v4 mixed dataset (see conversation/mix.py).
+
+        Bucket shares: 25% maths+calculator tool, 20% general Q&A,
+        20% instruction/chat, 15% multi-turn memory, 10% coding,
+        5% Hindi/Hinglish+refusal, 5% facts.
+        """
+        if cache_path and os.path.exists(cache_path):
+            loaded = self.load(cache_path, self.tokenizer)
+            self.samples = loaded.samples
+            self.groups = loaded.groups
+            print(f"\n⚡ CACHE HIT — {len(self.samples)} samples from {cache_path}")
+            print("   (delete the file to force re-tokenization)")
+            return
+
+        from continuum.conversation.mix import build_v4_conversations
+
+        print("=" * 50)
+        print("📚 BUILDING V4 DATA MIX")
+        print("=" * 50)
+        print()
+        items = build_v4_conversations(
+            target_total=target_total, seed=seed, include_hub=include_hub
+        )
+        conversations = [it["conversation"] for it in items]
+
+        # Deduplicate again across buckets.
+        seen_keys = set()
+        unique_conversations = []
+        for conv in conversations:
+            key = self._conversation_key(conv)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique_conversations.append(conv)
+        n_dropped = len(conversations) - len(unique_conversations)
+        if n_dropped:
+            print(f"   🧹 Dropped {n_dropped} exact duplicates")
+
+        print(f"\n📝 Tokenizing {len(unique_conversations)} conversations...")
+        workers = num_workers if num_workers is not None else min(4, os.cpu_count() or 1)
+        self.samples = []
+        self.groups = []
+        if workers > 1:
+            import multiprocessing as mp
+            try:
+                chunksize = max(16, len(unique_conversations) // (workers * 8))
+                with mp.Pool(
+                    workers,
+                    initializer=_mp_worker_init,
+                    initargs=(self.tokenizer, self.max_seq_len),
+                ) as pool:
+                    results = pool.map(
+                        _mp_format_conversation, unique_conversations, chunksize=chunksize
+                    )
+                for gid, chunks in enumerate(results):
+                    self.samples.extend(chunks)
+                    self.groups.extend([gid] * len(chunks))
+                print(f"   ⚡ Parallel tokenization: {workers} workers")
+            except Exception as e:
+                print(f"   ⚠️ Parallel tokenization failed ({type(e).__name__}: {e})")
+                print("   → falling back to serial")
+                for gid, conv in enumerate(tqdm(unique_conversations)):
+                    chunks = self._format_and_tokenize(conv)
+                    self.samples.extend(chunks)
+                    self.groups.extend([gid] * len(chunks))
+        else:
+            for gid, conv in enumerate(tqdm(unique_conversations)):
+                chunks = self._format_and_tokenize(conv)
+                self.samples.extend(chunks)
+                self.groups.extend([gid] * len(chunks))
+
+        if cache_path:
+            self.save(cache_path)
+
+        print("\n✅ V4 dataset ready!")
+        print(f"   → {len(self.samples)} training samples created")
+
     def save(self, path: str):
         """Save tokenized dataset to disk."""
         import torch

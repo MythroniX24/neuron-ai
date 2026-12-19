@@ -337,7 +337,7 @@ def main():
     bench_parser.add_argument("--samples", type=int, default=46800,
                               help="Training samples per epoch (Alpaca train split = 46800)")
     bench_parser.add_argument("--epochs", type=int, default=3)
-    bench_parser.add_argument("--vocab_size", type=int, default=3834)
+    bench_parser.add_argument("--vocab_size", type=int, default=3840)
     bench_parser.add_argument("--device", default="cpu")
     bench_parser.add_argument("--compile", action="store_true")
     bench_parser.add_argument("--checkpoint_dir", default="/tmp/continuum_bench")
