@@ -14,6 +14,7 @@ import torch
 from typing import Dict, Optional, Generator
 
 from continuum.conversation.template import ChatTemplate, Conversation, Message, Role
+from continuum.tools.calculator import extract_calc_calls, execute_calc
 from continuum.model.model import ContinuumModel
 # ⚡ FIX: ContinuumInference is imported LAZILY inside __init__ (see below).
 # engine.py imports continuum.conversation.template at module level, so a
@@ -62,10 +63,16 @@ class ConversationManager:
         use_compile: bool = True,
         max_history_turns: int = 10,
         max_context_length: int = 2048,
+        enable_tools: bool = True,
+        max_tool_calls: int = 2,
     ):
         self.model = model
         self.tokenizer = tokenizer
         self.device = device
+        # Calculator tool loop: if the model writes calc(...) the runtime runs
+        # the safe calculator and feeds the result back (up to 2 calls/turn).
+        self.enable_tools = enable_tools
+        self.max_tool_calls = max_tool_calls
         
         # ⚡ FIX: use the SAME system prompt the model was trained with.
         # Training injects DEFAULT_SYSTEM_PROMPT for every conversation, so a
@@ -121,7 +128,8 @@ class ConversationManager:
         """
         # Add user message
         self.conversation.add_user_message(message)
-        
+        turn_start = len(getattr(self.engine, "conversation_tokens", []) or [])
+
         # ⚡ FIX: The engine keeps O(1) recurrent state across turns. Re-sending the
         # FULL transcript every turn double-counted the whole history (it lived once
         # in the model state AND again in the prompt) and made context grow
@@ -136,10 +144,8 @@ class ConversationManager:
             prompt = self._next_turn_prompt(message)
         else:
             prompt = self.conversation.get_prompt(add_generation_prompt=True)
-        
-        # Generate response
-        response = self.engine.generate(
-            prompt,
+
+        gen_kwargs = dict(
             max_new_tokens=max_new_tokens or self.max_new_tokens,
             temperature=temperature or self.temperature,
             top_k=kwargs.get("top_k", self.top_k),
@@ -147,14 +153,54 @@ class ConversationManager:
             repetition_penalty=kwargs.get("repetition_penalty", self.repetition_penalty),
             stream=False,
         )
-        
-        # Parse response (engine returns string when stream=False)
+
+        # Generate response
+        response = self.engine.generate(prompt, **gen_kwargs)
         response = self.conversation.template.parse_response(response)
-        
-        # Add to conversation history
+
+        # Calculator tool loop: run calc(...) calls and continue the same turn.
+        tool_calls_used = 0
+        while self.enable_tools and tool_calls_used < self.max_tool_calls:
+            calls = extract_calc_calls(response)
+            if not calls:
+                break
+            # Record the assistant's tool-call turn in the transcript.
+            self.conversation.add_assistant_message(response)
+            tool_contents = []
+            for expr, _start, _end in calls:
+                if tool_calls_used >= self.max_tool_calls:
+                    break
+                tool_calls_used += 1
+                result = execute_calc(expr)
+                tool_contents.append(result)
+                self.conversation.add_tool_message(result)
+            if not tool_contents:
+                break
+            cont_prompt = self._tool_continuation_prompt(tool_contents)
+            response = self.engine.generate(cont_prompt, **gen_kwargs)
+            response = self.conversation.template.parse_response(response)
+
+        # Add final assistant response to conversation history
         self.conversation.add_assistant_message(response)
-        
+
+        # Write this turn's content into PMB once, after the turn is complete.
+        try:
+            new_tokens = list(getattr(self.engine, "conversation_tokens", []) or [])[turn_start:]
+            if new_tokens:
+                self.engine.write_pmb_from_tokens(new_tokens)
+        except Exception:
+            pass
+
         return response
+
+    @staticmethod
+    def _tool_continuation_prompt(tool_contents):
+        """Prompt that feeds tool results back and opens the next assistant turn."""
+        tool_parts = [
+            f"{ChatTemplate.TOOL_START_TOKEN}\n{content}\n{ChatTemplate.TOOL_END_TOKEN}"
+            for content in tool_contents
+        ]
+        return "\n" + "\n".join(tool_parts) + f"\n{ChatTemplate.ASSISTANT_TOKEN}\n"
     
     def chat_stream(
         self,
@@ -168,8 +214,17 @@ class ConversationManager:
         
         Yields tokens one at a time.
         """
+        # With tools enabled the assistant may need to pause and call the
+        # calculator, so run the full tool-aware chat and yield the final text.
+        # (Token streaming without tools keeps the old fast streaming path.)
+        if self.enable_tools:
+            yield self.chat(message, max_new_tokens=max_new_tokens,
+                            temperature=temperature, **kwargs)
+            return
+
         # Add user message
         self.conversation.add_user_message(message)
+        turn_start = len(getattr(self.engine, "conversation_tokens", []) or [])
         
         # ⚡ FIX: The engine keeps O(1) recurrent state across turns. Re-sending the
         # FULL transcript every turn double-counted the whole history (it lived once
@@ -204,6 +259,12 @@ class ConversationManager:
         full_response = "".join(collected_tokens)
         parsed = self.conversation.template.parse_response(full_response)
         self.conversation.add_assistant_message(parsed)
+        try:
+            new_tokens = list(getattr(self.engine, "conversation_tokens", []) or [])[turn_start:]
+            if new_tokens:
+                self.engine.write_pmb_from_tokens(new_tokens)
+        except Exception:
+            pass
     
     @staticmethod
     def _next_turn_prompt(message: str) -> str:
