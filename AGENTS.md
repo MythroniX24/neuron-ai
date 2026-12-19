@@ -32,3 +32,9 @@ These rules apply to every change in this repository.
 - Never start, push or restart a Kaggle training run without asking the user first.
 - Wait for a clear "yes" from the user before every run.
 - Checking status, logs and outputs is allowed without asking.
+
+## 6. Kaggle API
+
+- The `KAGGLE_API_TOKEN` secret is available in the environment for the `kaggle` CLI.
+- Use it to push a kernel version, set the accelerator, and check run status.
+- Never print, log, or commit the token.
