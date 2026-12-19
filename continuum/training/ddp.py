@@ -78,8 +78,8 @@ DEFAULTS = {
     "learning_rate": 3e-4,
     "weight_decay": 0.1,
     "max_grad_norm": 1.0,
-    "num_workers": 2,
-    "prefetch_factor": 4,  # batches queued per loader worker (GPU never starves)
+    "num_workers": 0,
+    "prefetch_factor": 4,  # batches queued per loader worker (GPU never starves); 0 workers disables multiprocessing
     "log_interval": 50,
     "max_seq_len": 512,  # same as the notebook v4 cache (seq_len_end=384)
     "backend": None,  # nccl on GPU, gloo on CPU
