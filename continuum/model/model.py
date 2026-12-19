@@ -893,6 +893,12 @@ class ContinuumModel(nn.Module):
         if (getattr(self, "_train_parallel", False) and self.training
                 and glt_states is None and window_caches is None
                 and token_ids.dim() == 2):
+            # ⚡ SPEED: DDP training can attach a torch.compile'd copy of
+            # forward_parallel here (with a permanent eager fallback). It
+            # returns exactly the same tensors as forward_parallel.
+            compiled = getattr(self, "_compiled_train_fwd", None)
+            if compiled is not None and pmb_readouts is None:
+                return compiled(token_ids, core_max_loops=core_max_loops)
             return self.forward_parallel(token_ids, core_max_loops=core_max_loops,
                                         pmb_readouts=pmb_readouts)
 

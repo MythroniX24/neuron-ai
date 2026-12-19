@@ -58,6 +58,8 @@ class ContinuumTrainer:
         use_parallel_forward: bool = True,
         use_gradient_checkpointing: bool = False,  # ⚡ Phase 8: Save VRAM on embedding output
         adl_train_every: int = 0,  # ⚡ 0 = never (legacy); N = every Nth optimizer step runs full-ADL
+        use_swa: bool = False,  # ⚡ average the last epochs' weights (SWA), zero training cost
+        swa_last_epochs: int = 2,  # how many final epochs go into the SWA average
     ):
         self.model = model
         self.device = device
@@ -107,6 +109,15 @@ class ContinuumTrainer:
             # faster kernels for the entire run.
             torch.backends.cudnn.benchmark = True
         self.use_parallel_forward = use_parallel_forward
+        # ⚡ QUALITY: SWA (Stochastic Weight Averaging). Averaging the weights
+        # of the last few epochs lands in a flatter minimum and usually lowers
+        # validation loss at ZERO training cost (only a weight copy per epoch
+        # and one extra validation pass at the end). Selected only when it
+        # beats the best single-epoch validation loss.
+        self.use_swa = bool(use_swa)
+        self.swa_last_epochs = max(1, int(swa_last_epochs))
+        self._swa_state = None
+        self._swa_count = 0
         # ⚡ FIX: store the flag — the notebook checks
         # trainer.use_gradient_checkpointing at train time, but the
         # attribute was never assigned (AttributeError crash).
@@ -135,7 +146,10 @@ class ContinuumTrainer:
         self._fwd_train = None
         self._fwd_val = None
         if self.is_ddp:
-            print("  ℹ️  DDP: torch.compile skipped (use the per-rank plain path)")
+            if getattr(_base_model, "_compiled_train_fwd", None) is not None:
+                print("  ✅ DDP: torch.compile active on the per-rank training forward")
+            else:
+                print("  ℹ️  DDP: torch.compile skipped (use the per-rank plain path)")
         elif compile_model and device == "cuda":
             mode = "max-autotune" if compile_mode == "max-autotune" else "default"
             try:
@@ -355,6 +369,13 @@ class ContinuumTrainer:
                 gate_lists.append(gates)
         if not gate_lists:
             return None
+        # ⚡ FIX (ADL steps): on a full-ADL step the Core runs token by token, so
+        # its FFN gates are [B, 1, K] while Perception/Output gates are [B, L, K].
+        # torch.stack needs equal shapes. Keep only gates that match the first
+        # layer's [B, L, K] shape — the sparsity term still covers every layer
+        # of the parallel stages, and no step crashes.
+        ref_shape = gate_lists[0].shape
+        gate_lists = [g for g in gate_lists if g.shape == ref_shape]
         # Per-layer gates are [B, L, K]; stack on a trailing layer axis.
         return torch.stack(gate_lists, dim=-1)
 
@@ -917,6 +938,16 @@ class ContinuumTrainer:
 
             self.save_checkpoint(epoch, is_best=is_best)
 
+            # ⚡ QUALITY (SWA): snapshot weights at the end of each of the last
+            # `swa_last_epochs` epochs. Averaged and validated after the loop.
+            if self.use_swa and epoch >= num_epochs - self.swa_last_epochs:
+                self._accumulate_swa()
+
+        # ⚡ QUALITY (SWA): validate the averaged weights once. Keep them only
+        # if they beat the best single-epoch validation loss.
+        if self._swa_count > 0:
+            self._finish_swa(val_loader)
+
         # ⚡ Real throughput numbers — needed to answer "how long does it take".
         total_time = time.time() - self.training_start_time
         print(f"\nTraining done: {total_time/60:.1f} min, "
@@ -930,6 +961,53 @@ class ContinuumTrainer:
             "val_ppls": self._history_val_ppls,
             "epochs": self._history_epochs,
         }
+
+    def _accumulate_swa(self):
+        """Add the current weights to the CPU SWA running sum (fp32)."""
+        sd = self.raw_model.state_dict()
+        if self._swa_state is None:
+            self._swa_state = {
+                k: v.detach().float().cpu().clone()
+                for k, v in sd.items() if v.is_floating_point()
+            }
+            self._swa_count = 1
+            return
+        for k, v in sd.items():
+            if k in self._swa_state:
+                self._swa_state[k].add_(v.detach().float().cpu())
+        self._swa_count += 1
+        print(f"  📦 SWA: {self._swa_count} snapshots collected")
+
+    def _finish_swa(self, val_loader):
+        """Validate the averaged weights; keep them if they are better."""
+        avg = {k: v / self._swa_count for k, v in self._swa_state.items()}
+        # Backup the current weights on CPU so a worse average is rolled back.
+        live = self.raw_model.state_dict()
+        backup = {k: v.detach().cpu().clone() for k, v in live.items()
+                  if k in avg}
+        cur = dict(live)
+        with torch.no_grad():
+            for k, v in avg.items():
+                cur[k].copy_(v.to(device=cur[k].device, dtype=cur[k].dtype))
+        _invalidate = getattr(self.raw_model, "invalidate_weight_caches", None)
+        if _invalidate is not None:
+            _invalidate()
+        swa_metrics = self.validate(val_loader, max_batches=40)
+        swa_loss = swa_metrics["val_loss"]
+        print(f"  📦 SWA validation: val_loss={swa_loss:.4f}, val_ppl={swa_metrics['val_ppl']:.1f} "
+              f"(best single epoch: {self.best_val_loss:.4f})")
+        if swa_loss < self.best_val_loss:
+            self.best_val_loss = swa_loss
+            self.save_checkpoint(self._history_epochs[-1] - 1, is_best=True)
+            print("  ✅ SWA weights kept as best_model.pt")
+        else:
+            with torch.no_grad():
+                for k, v in backup.items():
+                    cur[k].copy_(v.to(device=cur[k].device, dtype=cur[k].dtype))
+            if _invalidate is not None:
+                _invalidate()
+            print("  ↩️  SWA average was not better — kept the best single-epoch weights")
+        self._swa_state = None
 
     def save_checkpoint(self, epoch: int, is_best: bool = False):
         """Save model checkpoint."""
