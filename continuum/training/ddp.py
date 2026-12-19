@@ -381,6 +381,17 @@ def _train_rank(rank, world_size, cfg, device, backend):
     # than the best (the cosine tail often ends slightly above the best val).
     trainer.save_checkpoint(cfg["epochs"], is_best=False)
     if rank == 0:
+        # ⚡ FIX: export the BEST-validation weights, not the last epoch. SWA
+        # (when accepted) is already stored in best_model.pt, so loading that
+        # file exports best-epoch or SWA weights, whichever validated lower.
+        _best_path = os.path.join(cfg["checkpoint_dir"], "best_model.pt")
+        if os.path.exists(_best_path):
+            try:
+                _best = torch.load(_best_path, map_location="cpu", weights_only=False)
+                trainer.raw_model.load_state_dict(_best["model_state_dict"])
+                print(f"  ✅ Exporting best-validation weights (val_loss={trainer.best_val_loss:.4f})")
+            except Exception as _best_err:
+                print(f"  ⚠️ best_model.pt not loaded ({_best_err}) — exporting current weights")
         # Same file the single-GPU notebook and the phone loader expect.
         export = os.path.join(cfg["checkpoint_dir"], "continuum_max_for_mobile.pt")
         torch.save({

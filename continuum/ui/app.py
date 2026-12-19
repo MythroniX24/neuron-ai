@@ -162,19 +162,21 @@ def get_model():
                     config = checkpoint["config"]
                     state_dict = checkpoint.get("model_state_dict", checkpoint)
 
-                    # INT8 runtime exports hold QuantizedLinear buffer keys — they only
-                    # load into an already-quantized model skeleton, so reject them here.
+                    # INT8 exports hold QuantizedLinear buffer keys — build the
+                    # matching quantized skeleton before loading (previously
+                    # they were rejected and the app served an untrained model).
                     if any(k.endswith("weight_int8") for k in state_dict.keys()):
-                        print("⚠️ INT8 runtime export detected — cannot load into a plain "
-                              "model. Export FP32 checkpoints for serving. Using untrained model.")
-                        model = create_continuum_nano()
+                        from continuum.inference.engine import apply_int8_quantization
+                        print("Loading INT8 quantized checkpoint...")
+                        model = ContinuumModel(config)
+                        apply_int8_quantization(model)
                     else:
                         model = ContinuumModel(config)
-                        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-                        if missing:
-                            print(f"⚠️ {len(missing)} missing keys (e.g. {missing[0]})")
-                        if unexpected:
-                            print(f"⚠️ {len(unexpected)} unexpected keys (e.g. {unexpected[0]})")
+                    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+                    if missing:
+                        print(f"⚠️ {len(missing)} missing keys (e.g. {missing[0]})")
+                    if unexpected:
+                        print(f"⚠️ {len(unexpected)} unexpected keys (e.g. {unexpected[0]})")
                 else:
                     print("No checkpoint found — creating untrained Continuum-Nano.")
                     model = create_continuum_nano()

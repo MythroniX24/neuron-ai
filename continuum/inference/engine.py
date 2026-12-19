@@ -1039,25 +1039,30 @@ class ContinuumInference:
         vocab_hi = max(4, min(100, getattr(self.model.config, "vocab_size", 16000)))
         if use_compile and _HAS_COMPILE:
             try:
-                self._compiled_forward = torch.compile(
+                _compiled = torch.compile(
                     model.forward, fullgraph=False, mode=compile_mode
                 )
                 # Warm up compilation
                 t0 = time.time()
                 dummy = torch.randint(0, vocab_hi, (1, 4), device=device)
-                _ = self._compiled_forward(dummy)
+                _ = _compiled(dummy)
                 elapsed = time.time() - t0
+                # ⚡ FIX: keep an eager fallback for errors that only appear on
+                # later shapes during chat. Before, a compile failure after
+                # warmup crashed generate() instead of falling back to eager.
+                self._compiled_forward = _EagerFallbackFn(model.forward, _compiled)
                 print(f"  torch.compile: model compiled ({compile_mode} mode, {elapsed:.1f}s warmup)")
             except Exception as e:
                 # Fallback: try default mode if max-autotune fails
                 if compile_mode == "max-autotune":
                     try:
                         compile_mode = "default"
-                        self._compiled_forward = torch.compile(
+                        _compiled = torch.compile(
                             model.forward, fullgraph=False, mode=compile_mode
                         )
                         dummy = torch.randint(0, vocab_hi, (1, 4), device=device)
-                        _ = self._compiled_forward(dummy)
+                        _ = _compiled(dummy)
+                        self._compiled_forward = _EagerFallbackFn(model.forward, _compiled)
                         print(f"  torch.compile: model compiled ({compile_mode} mode — max-autotune failed)")
                     except Exception as e2:
                         print(f"  torch.compile disabled: {e2}")

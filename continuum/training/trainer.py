@@ -436,6 +436,15 @@ class ContinuumTrainer:
         if accumulation_step == 1:
             self.optimizer.zero_grad(set_to_none=True)  # Faster than zero_grad()
 
+        # ⚡ DDP: turn off gradient sync BEFORE forward for every micro-step
+        # except the last one of an accumulation group. DDP reads this flag in
+        # forward() (where it arms the unused-parameter hook), so setting it
+        # only before backward was too late and forced DDP to trace the graph
+        # on every micro-step. Restored on every exit path below.
+        _skip_sync = self.is_ddp and not is_optimizer_step
+        if _skip_sync:
+            self.model.require_backward_grad_sync = False
+
         # ⚡ AMP: Forward pass in FP16 (Tensor Cores enabled)
         # ⚡ core_max_loops: 1 on the regular fast path; on scheduled full-ADL
         # steps (every adl_train_every-th optimizer step) None lets the Core
@@ -517,6 +526,8 @@ class ContinuumTrainer:
         # are a curriculum artefact, not a numerical failure, and the epoch
         # average must not count them as a 0.0 loss.
         if skip_empty:
+            if _skip_sync:
+                self.model.require_backward_grad_sync = True
             return {
                 "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
                 "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
@@ -527,20 +538,14 @@ class ContinuumTrainer:
         if skip_nan:
             # Log warning so user knows NaN was detected and handled
             print(f"  ⚠️ NaN/Inf loss at step {self.global_step} — skipping (scale factor will self-adjust)")
+            if _skip_sync:
+                self.model.require_backward_grad_sync = True
             # Skip backward — prevents NaN from corrupting accumulated gradients
             return {
                 "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
                 "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
                 "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
             }
-
-        # ⚡ DDP: skip the gradient all-reduce on every micro-step except the
-        # last one of an accumulation group. DDP reads this flag when the
-        # backward pass runs, so it must stay False until after backward()
-        # (the next forward sets it back to True on its own).
-        _skip_sync = self.is_ddp and not is_optimizer_step
-        if _skip_sync:
-            self.model.require_backward_grad_sync = False
 
         # ⚡ AMP: Backward with GradScaler (prevents FP16 underflow)
         if self.scaler is not None:
@@ -745,8 +750,17 @@ class ContinuumTrainer:
 
         # Token-weighted CE: the loss an ordinary sample sees. val_ppl uses the
         # same number so per-token and per-reply perplexity stay consistent.
-        val_loss = total_ce_tokens / max(total_tokens, 1)
-        val_ppl = math.exp(val_loss)
+        if total_tokens == 0:
+            val_loss = float("inf")
+            val_ppl = float("inf")
+        else:
+            val_loss = total_ce_tokens / total_tokens
+            # A diverged model can push val_loss past exp()'s range; report
+            # inf instead of crashing training with OverflowError.
+            try:
+                val_ppl = math.exp(val_loss)
+            except OverflowError:
+                val_ppl = float("inf")
 
         # ⚡ REPORT: say how many batches the number covers.
         return {
@@ -789,6 +803,19 @@ class ContinuumTrainer:
             seq_len_warmup_epochs: Epochs over which to linearly ramp sequence length
             grad_accum_steps: Number of batches to accumulate gradients over
         """
+        # ⚡ FIX: a fresh train() call must not inherit schedule state from an
+        # earlier train_step() run (the notebook speed probe runs micro/optimizer
+        # steps before train()). Restore the base LR on every param group so the
+        # cosine scheduler is created from the true base LR, and reset counters
+        # and loss weights.
+        for group in self.optimizer.param_groups:
+            group["lr"] = self.base_lr
+        self._optimizer_step_count = 0
+        self.global_step = 0
+        self.total_tokens_processed = 0
+        self._swa_state = None
+        self._swa_count = 0
+
         total_steps = len(train_loader) * num_epochs
         # ⚡ FIX: Count optimizer steps exactly, including the flushed partial
         # accumulation group at the end of each epoch (train() steps once per
@@ -796,6 +823,8 @@ class ContinuumTrainer:
         # Floor division undercounted the cosine schedule's horizon.
         steps_per_epoch = math.ceil(len(train_loader) / max(1, grad_accum_steps))
         self._total_optimizer_steps = max(1, steps_per_epoch * num_epochs)
+        # Reset the annealed loss weights to their step-0 values.
+        self.loss_fn.anneal_weights(0, self._total_optimizer_steps)
 
         # ⚡ FIX: cap warmup at 25% of the run. The Kaggle config asks for
         # warmup_steps=500 on a ~1080-optimizer-step run — 46% of the whole
