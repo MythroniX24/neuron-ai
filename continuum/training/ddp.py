@@ -84,7 +84,67 @@ DEFAULTS = {
     "max_seq_len": 1024,
     "backend": None,  # nccl on GPU, gloo on CPU
     "ddp_timeout_min": 30,  # process-group timeout; 10 min (torch default) is tight on T4
+    # ⚡ SPEED: compile each rank's training forward (torch.compile, default
+    # mode). Falls back to eager on the first failure, so it can never kill a
+    # run. Math is unchanged.
+    "compile_model": True,
+    # ⚡ QUALITY: average the last 2 epochs' weights (SWA) and keep them when
+    # they beat the best single epoch. No extra training compute.
+    "use_swa": True,
+    "swa_last_epochs": 2,
+    # ⚡ ADL: run a full adaptive-depth step every Nth optimizer step so the
+    # halting head also trains. 0 = legacy fast path only.
+    "adl_train_every": 0,
 }
+
+
+class _CompiledWithFallback:
+    """Call a compiled training forward; drop to eager for good on any error."""
+
+    def __init__(self, eager_fn, compiled_fn):
+        self._eager = eager_fn
+        self._compiled = compiled_fn
+        self._broken = False
+
+    def __call__(self, *args, **kwargs):
+        if not self._broken:
+            try:
+                return self._compiled(*args, **kwargs)
+            except Exception as e:
+                self._broken = True
+                print(f"  ⚠️ compiled training forward failed ({type(e).__name__}: {e}) "
+                      "— using eager for the rest of the run", flush=True)
+        return self._eager(*args, **kwargs)
+
+
+def _enable_compiled_forward(model, device, backend):
+    """Attach a compiled forward_parallel to the model (DDP-safe, with fallback).
+
+    PyTorch recommends compiling the inner module and then wrapping it in DDP,
+    not compiling the DDP wrapper. The function is verified once on a tiny
+    tensor before training; if compilation fails here or later, training runs
+    eager.
+    """
+    if backend != "nccl" or not torch.cuda.is_available():
+        return False
+    try:
+        from torch._dynamo import config as _dynamo_config
+        _dynamo_config.cache_size_limit = 64  # curriculum + bucketed shapes
+        _dynamo_config.capture_scalar_outputs = True
+        compiled = torch.compile(model.forward_parallel, mode="default", fullgraph=False)
+        ids = torch.zeros(2, 32, dtype=torch.long, device=device)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+            out = compiled(ids, core_max_loops=1)
+        _ = out["logits"].shape
+        model._compiled_train_fwd = _CompiledWithFallback(model.forward_parallel, compiled)
+        print(f"  ✅ torch.compile active on training forward (rank {torch.distributed.get_rank()})",
+              flush=True)
+        return True
+    except Exception as e:
+        model._compiled_train_fwd = None
+        print(f"  ⚠️ torch.compile unavailable ({type(e).__name__}: {e}) — using eager",
+              flush=True)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -157,18 +217,42 @@ class RankBucketBatchSampler(torch.utils.data.Sampler):
             yield batch
 
 
-def _split_indices(n_samples, world_size, rank, val_fraction=0.1, seed=1234):
-    """Shuffled train/val split, then this rank's equal-sized shard."""
+def _split_indices(n_samples, world_size, rank, val_fraction=0.1, seed=1234, groups=None):
+    """Shuffled train/val split, then this rank's equal-sized shard.
+
+    ⚡ QUALITY: when `groups` is given (one id per sample, shared by all chunks
+    of the same conversation), whole conversations go to train OR val. Before,
+    long conversations were split into overlapping chunks that could land on
+    both sides, so validation saw text the model trained on and the "best"
+    epoch could be chosen on leaked data.
+    """
     import random
     rng = random.Random(seed)
     idx = list(range(n_samples))
-    rng.shuffle(idx)
-    val_n = max(world_size, int(n_samples * val_fraction))
-    val_n -= val_n % world_size
-    val_idx = idx[:val_n]
-    train_idx = idx[val_n:]
-    # Equal shard size: ranks must run the same number of batches.
+    if groups is None or len(groups) != n_samples:
+        rng.shuffle(idx)
+        val_n = max(world_size, int(n_samples * val_fraction))
+        val_n -= val_n % world_size
+        val_idx = idx[:val_n]
+        train_idx = idx[val_n:]
+        train_idx = train_idx[:(len(train_idx) // world_size) * world_size]
+        return train_idx[rank::world_size], val_idx[rank::world_size]
+
+    by_group = {}
+    for i, g in enumerate(groups):
+        by_group.setdefault(g, []).append(i)
+    gids = list(by_group.keys())
+    rng.shuffle(gids)
+    target_val = int(n_samples * val_fraction)
+    val_idx, train_idx = [], []
+    for g in gids:
+        if len(val_idx) < target_val:
+            val_idx.extend(by_group[g])
+        else:
+            train_idx.extend(by_group[g])
+    # Equal shard sizes: ranks must run the same number of batches.
     train_idx = train_idx[:(len(train_idx) // world_size) * world_size]
+    val_idx = val_idx[:(len(val_idx) // world_size) * world_size]
     return train_idx[rank::world_size], val_idx[rank::world_size]
 
 
@@ -205,7 +289,8 @@ def _train_rank(rank, world_size, cfg, device, backend):
     ds = ConversationalDataset.load(cfg["dataset_cache"], tokenizer)
     lengths = [len(s[0]) for s in ds.samples]
 
-    train_idx, val_idx = _split_indices(len(ds.samples), world_size, rank)
+    train_idx, val_idx = _split_indices(len(ds.samples), world_size, rank,
+                                        groups=getattr(ds, "groups", None))
     train_ds = TokenDataset(ds.samples, train_idx)
     val_ds = TokenDataset(ds.samples, val_idx)
 
@@ -247,6 +332,10 @@ def _train_rank(rank, world_size, cfg, device, backend):
     model.to(device)
     # Training forward through DDP's __call__ (see ContinuumModel.forward).
     model._train_parallel = True
+    # ⚡ SPEED: compile the INNER module's training forward before DDP wraps
+    # it (PyTorch's recommended order). Any compile failure falls back to eager.
+    if cfg.get("compile_model", True):
+        _enable_compiled_forward(model, device, backend)
     # The halting head is unused on the fast training path, so DDP must be told
     # that some parameters get no gradient.
     ddp_model = torch.nn.parallel.DistributedDataParallel(
@@ -273,6 +362,9 @@ def _train_rank(rank, world_size, cfg, device, backend):
         use_amp=True,
         compile_model=False,
         use_parallel_forward=True,
+        adl_train_every=cfg.get("adl_train_every", 0),
+        use_swa=cfg.get("use_swa", False),
+        swa_last_epochs=cfg.get("swa_last_epochs", 2),
     )
 
     history = trainer.train(

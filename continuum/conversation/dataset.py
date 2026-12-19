@@ -296,6 +296,10 @@ class ConversationalDataset:
         self.tokenizer = tokenizer
         self.max_seq_len = max_seq_len
         self.samples: List[Tuple[List[int], List[int]]] = []  # (input_ids, labels)
+        # ⚡ QUALITY: one group id per sample. All chunks of the same
+        # conversation share an id, so the train/val split can keep a whole
+        # conversation on one side (no overlapping-chunk leakage).
+        self.groups: List[int] = []
         self.chat_template = chat_template or ChatTemplate(add_generation_prompt=False)
     
     def _format_and_tokenize(self, conversation: List[Dict], mask_non_assistant: bool = True) -> List[Tuple[List[int], List[int]]]:
@@ -481,10 +485,23 @@ class ConversationalDataset:
 
         return masked
 
+    @staticmethod
+    def _conversation_key(conversation: List[Dict]) -> str:
+        """Hashable key for exact-duplicate detection (whitespace/case folded)."""
+        import hashlib
+        parts = []
+        for turn in conversation:
+            role = str(turn.get("role", "")).strip().lower()
+            content = " ".join(str(turn.get("content", "")).split()).lower()
+            parts.append(role + ":" + content)
+        return hashlib.sha1("\n".join(parts).encode("utf-8", "ignore")).hexdigest()
+
     def add_sample(self, conversation: List[Dict]):
         """Add a single conversation to the dataset."""
         chunks = self._format_and_tokenize(conversation)
+        gid = (max(self.groups) + 1) if self.groups else 0
         self.samples.extend(chunks)
+        self.groups.extend([gid] * len(chunks))
     
     def load_from_jsonl(self, path: str, max_samples: Optional[int] = None):
         """
@@ -495,6 +512,8 @@ class ConversationalDataset:
         """
         print(f"Loading conversations from {path}...")
         count = 0
+        dropped = 0
+        seen = set()
         with open(path, "r") as f:
             for line in f:
                 if max_samples and count >= max_samples:
@@ -507,10 +526,16 @@ class ConversationalDataset:
                 except json.JSONDecodeError:
                     continue
                 if "conversation" in data:
+                    key = self._conversation_key(data["conversation"])
+                    if key in seen:
+                        dropped += 1
+                        continue
+                    seen.add(key)
                     self.add_sample(data["conversation"])
                     count += 1
-        
-        print(f"  Loaded {count} conversations → {len(self.samples)} training samples")
+
+        print(f"  Loaded {count} conversations → {len(self.samples)} training samples"
+              + (f" ({dropped} exact duplicates dropped)" if dropped else ""))
     
     def load_from_hub(
         self,
@@ -544,6 +569,7 @@ class ConversationalDataset:
         if cache_path and os.path.exists(cache_path):
             loaded = self.load(cache_path, self.tokenizer)
             self.samples = loaded.samples
+            self.groups = loaded.groups
             print(f"\n⚡ CACHE HIT — {len(self.samples)} samples from {cache_path}")
             print("   (delete the file to force re-tokenization)")
             return
@@ -578,9 +604,26 @@ class ConversationalDataset:
             print("   Please check your internet connection.")
             return
         
-        print(f"\n📝 Tokenizing {len(all_conversations)} conversations...")
+        # ⚡ QUALITY: drop exact duplicate conversations before tokenizing.
+        # Alpaca and Dolly share some questions, and duplicates make the model
+        # over-weight those answers (and inflate validation if both copies
+        # split across train and val).
+        seen_keys = set()
+        unique_conversations = []
+        for item in all_conversations:
+            key = self._conversation_key(item["conversation"])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique_conversations.append(item["conversation"])
+        n_dropped = len(all_conversations) - len(unique_conversations)
+        if n_dropped:
+            print(f"   🧹 Dropped {n_dropped} exact duplicate conversations")
+
+        print(f"\n📝 Tokenizing {len(unique_conversations)} conversations...")
         workers = num_workers if num_workers is not None else min(4, os.cpu_count() or 1)
-        conversations = [item["conversation"] for item in all_conversations]
+        conversations = unique_conversations
+        self.groups = []
 
         if workers > 1:
             # ⚡ Parallel tokenization: identical output to serial (same static
@@ -596,17 +639,22 @@ class ConversationalDataset:
                     results = pool.map(
                         _mp_format_conversation, conversations, chunksize=chunksize
                     )
-                for chunks in results:
+                for gid, chunks in enumerate(results):
                     self.samples.extend(chunks)
+                    self.groups.extend([gid] * len(chunks))
                 print(f"   ⚡ Parallel tokenization: {workers} workers")
             except Exception as e:
                 print(f"   ⚠️ Parallel tokenization failed ({type(e).__name__}: {e})")
                 print("   → falling back to serial")
-                for conv in tqdm(conversations):
-                    self.samples.extend(self._format_and_tokenize(conv))
+                for gid, conv in enumerate(tqdm(conversations)):
+                    chunks = self._format_and_tokenize(conv)
+                    self.samples.extend(chunks)
+                    self.groups.extend([gid] * len(chunks))
         else:
-            for conv in tqdm(conversations):
-                self.samples.extend(self._format_and_tokenize(conv))
+            for gid, conv in enumerate(tqdm(conversations)):
+                chunks = self._format_and_tokenize(conv)
+                self.samples.extend(chunks)
+                self.groups.extend([gid] * len(chunks))
 
         if cache_path:
             self.save(cache_path)
@@ -620,6 +668,7 @@ class ConversationalDataset:
         data = {
             "input_ids": [s[0] for s in self.samples],
             "labels": [s[1] for s in self.samples],
+            "groups": list(self.groups) if len(self.groups) == len(self.samples) else None,
             "metadata": {
                 "max_seq_len": self.max_seq_len,
                 "num_samples": len(self.samples),
@@ -635,6 +684,12 @@ class ConversationalDataset:
         data = torch.load(path, weights_only=False)
         ds = cls(tokenizer, max_seq_len=data["metadata"]["max_seq_len"])
         ds.samples = list(zip(data["input_ids"], data["labels"]))
+        groups = data.get("groups")
+        if groups is not None and len(groups) == len(ds.samples):
+            ds.groups = list(groups)
+        else:
+            # Old cache without group ids: every sample is its own group.
+            ds.groups = list(range(len(ds.samples)))
         print(f"Dataset loaded from {path} ({len(ds.samples)} samples)")
         return ds
     
