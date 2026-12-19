@@ -363,6 +363,117 @@ def _glt_scan_einsum_with_state(
     return h, final_state
 
 
+def _glt_intra_chunk_einsum(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q: torch.Tensor,
+    gamma: torch.Tensor,
+    iota: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Einsum scan of short chunks, batched over (batch * n_chunks).
+
+    Inputs are [M, C, D] and the result is the exact same formula as
+    _glt_scan_einsum_with_state WITHOUT the initial-state term: the
+    intra-chunk readout h [M, C, D] and the state at the chunk end [M, D, D].
+    """
+    dtype = k.dtype
+
+    scores = torch.einsum("bld,btd->blt", v, q)
+
+    L = gamma.shape[1]
+    _mc = _GLT_MASK_CACHE.get((L, gamma.device))
+    if _mc is None:
+        j_idx = torch.arange(L, device=gamma.device)
+        _mc = (
+            j_idx.unsqueeze(1) < j_idx.unsqueeze(0),   # after [L, L] m > j
+            j_idx.unsqueeze(1) <= j_idx.unsqueeze(0),  # ge    [L, L] j <= t
+        )
+        _GLT_MASK_CACHE[(L, gamma.device)] = _mc
+    after, ge = _mc
+
+    scores = scores * ge.to(scores.dtype)
+    gamma_decay = gamma.float() if gamma.dtype != torch.float32 else gamma
+    M = torch.where(after.view(1, L, L, 1), gamma_decay.unsqueeze(1), 1.0)
+    R = M.cumprod(dim=2).to(scores.dtype)
+
+    term = R * scores.unsqueeze(-1) * (k * iota).unsqueeze(2)
+    h = term.sum(dim=1)
+
+    RL = R[:, :, -1, :]
+    final_state = torch.einsum("bld,ble->bde", RL * (iota * k).to(R.dtype), v)
+    return h, final_state
+
+
+def _glt_scan_einsum_vec_chunked_with_state(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q: torch.Tensor,
+    gamma: torch.Tensor,
+    iota: torch.Tensor,
+    chunk_size: int,
+    initial_state: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized exact chunked einsum scan (same values, fewer kernel launches).
+
+    The reference chunked scan runs one Python loop step per chunk, and each
+    step launches ~25 small kernels (einsum, mask, where, cumprod, mul, sum,
+    einsum...). The intra-chunk math is identical for every chunk, so it is
+    batched into ONE call over [B * n_chunks, C, D]. Only the tiny state
+    carry ([B, D, D], D = d_state) stays sequential, 12 steps at L = 384,
+    C = 32 instead of 12 full scan passes.
+
+    Padding: the sequence is padded to a multiple of chunk_size with gamma=1
+    and zero inputs. A padded step is an identity (state carried through),
+    so values for real positions are unchanged.
+    """
+    B, L, D = k.shape
+    C = chunk_size
+    n_chunks = (L + C - 1) // C
+    pad_len = n_chunks * C - L
+    if pad_len > 0:
+        k = F.pad(k, (0, 0, 0, pad_len))
+        v = F.pad(v, (0, 0, 0, pad_len))
+        q = F.pad(q, (0, 0, 0, pad_len))
+        gamma = F.pad(gamma, (0, 0, 0, pad_len), value=1.0)
+        iota = F.pad(iota, (0, 0, 0, pad_len))
+
+    L_pad = n_chunks * C
+    k_b = k.reshape(B, n_chunks, C, D).reshape(B * n_chunks, C, D)
+    v_b = v.reshape(B, n_chunks, C, D).reshape(B * n_chunks, C, D)
+    q_b = q.reshape(B, n_chunks, C, D).reshape(B * n_chunks, C, D)
+    g_b = gamma.reshape(B, n_chunks, C, D).reshape(B * n_chunks, C, D)
+    i_b = iota.reshape(B, n_chunks, C, D).reshape(B * n_chunks, C, D)
+
+    h_intra, fs_intra = _glt_intra_chunk_einsum(k_b, v_b, q_b, g_b, i_b)
+    h_intra = h_intra.reshape(B, n_chunks, C, D)
+    fs_intra = fs_intra.reshape(B, n_chunks, D, D)
+
+    # Per-position decay inside the chunk: P[b,n,t,d] = prod_{m<=t} gamma.
+    gamma_chunks = gamma.reshape(B, n_chunks, C, D)
+    P = torch.cumprod(gamma_chunks.float(), dim=2)  # [B, n_chunks, C, D] fp32
+    P_last = P[:, :, -1, :]                  # [B, n_chunks, D]
+
+    dtype = k.dtype
+    if initial_state is not None:
+        S = initial_state.float()
+    else:
+        S = torch.zeros(B, D, D, device=k.device, dtype=torch.float32)
+
+    carry_in = torch.empty(B, n_chunks, D, D, device=k.device, dtype=torch.float32)
+    for n in range(n_chunks):
+        carry_in[:, n] = S
+        # Same rounding order as the reference: fp32 carry, dtype cast when
+        # the initial state enters the readout / chunk-end formula.
+        S = fs_intra[:, n].float() + P_last[:, n].unsqueeze(-1) * S.to(dtype).float()
+
+    # Inter-chunk readout: P_t * (S_in @ q_t), one batched einsum.
+    h0 = torch.einsum("bnde,bnte->bntd", carry_in.to(dtype), q_b.reshape(B, n_chunks, C, D))
+    h = h_intra + P.to(dtype) * h0
+    h = h.reshape(B, L_pad, D)[:, :L, :]
+
+    return h, S.to(dtype)
+
+
 def _glt_scan_einsum_chunked_with_state(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -394,6 +505,15 @@ def _glt_scan_einsum_chunked_with_state(
     L = k.shape[1]
     if chunk_size >= L:
         return _glt_scan_einsum_with_state(k, v, q, gamma, iota, initial_state)
+
+    # ⚡ SPEED (math identical): run all chunks in one batched call and keep
+    # only the small [B, D, D] state carry sequential. Same recurrence, same
+    # FP32 carry, same rounding order; verified against the loop version.
+    if getattr(_glt_scan_einsum_chunked_with_state, "_use_vec", True):
+        return _glt_scan_einsum_vec_chunked_with_state(
+            k, v, q, gamma, iota, chunk_size=chunk_size,
+            initial_state=initial_state,
+        )
 
     # ⚡ SPEED/PRECISION: keep the carried state in FP32 between chunks. The
     # scan already computes in FP32; the old code cast the state back to the
