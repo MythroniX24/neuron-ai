@@ -74,6 +74,7 @@ class AnchorAttention(nn.Module):
         n_anchors: int = 8,
         n_static_anchors: int = 4,
         dropout: float = 0.0,
+        qk_norm: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
@@ -84,6 +85,12 @@ class AnchorAttention(nn.Module):
         self.n_anchors = n_anchors
         self.n_static_anchors = n_static_anchors
         self.n_pmb_anchors = n_anchors - n_static_anchors
+        # ⚡ QUALITY: QK-norm keeps attention logits bounded at high LR.
+        # Small-scale proxy work found it reduces LR sensitivity and enables
+        # stable training over a wider LR range. Applied to Q and K (per head).
+        self.qk_norm = bool(qk_norm)
+        self.q_norm = RMSNorm(self.head_dim) if self.qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim) if self.qk_norm else None
 
         assert d_model % n_heads == 0, f"d_model ({d_model}) must be divisible by n_heads ({n_heads})"
         assert n_heads % n_kv_heads == 0, f"n_heads ({n_heads}) must be divisible by n_kv_heads ({n_kv_heads})"
@@ -468,6 +475,8 @@ class AnchorAttention(nn.Module):
         # parallel anchor branch. The old code projected Q+K+V and discarded
         # K and V. Multiplying only the Q rows keeps the values identical.
         q = self._project_q(x_norm).view(B, L, self.n_heads, self.head_dim)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
 
         # Build key/value set: anchors (static + PMB) + window
         # ⚡ Phase 1: Use precomputed static K/V cache (refreshed once per forward pass)
@@ -500,6 +509,8 @@ class AnchorAttention(nn.Module):
 
         total_kv_len = all_k.shape[1]
         anchor_count = self.n_static_anchors + (self.n_pmb_anchors if pmb_readouts is not None else 0)
+        if self.k_norm is not None:
+            all_k = self.k_norm(all_k)
 
         # ⚡ Phase 6: FlexAttention — fused Triton kernel for custom attention patterns.
         # Uses score_mod for ALiBi + causal masking instead of materializing bias tensors.

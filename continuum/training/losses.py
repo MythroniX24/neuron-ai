@@ -35,6 +35,7 @@ class ContinuumLoss(nn.Module):
         sparsity_weight: float = 0.001,
         memory_weight: float = 0.1,
         label_smoothing: float = 0.0,
+        z_loss_weight: float = 0.0,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -44,6 +45,7 @@ class ContinuumLoss(nn.Module):
         self.ponder_weight = ponder_weight
         self.sparsity_weight = sparsity_weight
         self.memory_weight = memory_weight
+        self.z_loss_weight = z_loss_weight
 
         # Base cross-entropy. ⚡ QUALITY FIX: label_smoothing was 0.1.
         # That pushes 10% of the probability mass onto random tokens out of
@@ -52,8 +54,11 @@ class ContinuumLoss(nn.Module):
         # answers. It also made the training objective differ from the plain
         # CE used by validate() to pick the best checkpoint. GPT-3/Llama train
         # with no label smoothing; keep it configurable but default to 0.0.
+        # ⚡ SPEED: reduction='sum' + a GPU count keeps the value identical
+        # to the old mean over supervised tokens, but never calls .item()/
+        # int() on a GPU tensor (that forced a host sync every micro-step).
         self.ce_loss = nn.CrossEntropyLoss(
-            ignore_index=-100, label_smoothing=label_smoothing
+            ignore_index=-100, label_smoothing=label_smoothing, reduction="sum"
         )
         self._pad_token_id = pad_token_id
 
@@ -86,34 +91,22 @@ class ContinuumLoss(nn.Module):
         """
         B, L, V = logits.shape
 
-        # ⚡ FIX: a batch can contain NO supervised token at all. The trainer's
-        # sequence-length curriculum truncates each sample to [:L], which can
-        # cut the assistant answer away completely (short L, long user turn).
-        # nn.CrossEntropyLoss returns NaN when every target is ignore_index,
-        # so the whole step was discarded as "NaN/Inf loss" and a first epoch
-        # could train on nothing at all. Return a graph-connected zero instead:
-        # backward still works, the step is simply a no-op.
-        # ⚡ SPEED: build the supervised mask once and reuse its count. The old
-        # code ran torch.any(targets != -100) here AND (targets != -100).sum()
-        # at the end — two GPU syncs and two mask builds per micro-step.
+        # ⚡ FIX: a batch can contain NO supervised token at all. With
+        # reduction='sum' an all-ignore batch gives 0.0 (not NaN), and the
+        # count below divides by at least 1, so the loss stays finite and
+        # graph-connected without a GPU sync. The trainer also skips empty
+        # batches on the host before this point.
         sup_mask = targets != -100
-        n_supervised = int(sup_mask.sum())
-        if n_supervised == 0:
-            zero = logits.sum() * 0.0
-            return {
-                "total": zero,
-                "ce": zero.detach(),
-                "ponder": zero.detach(),
-                "sparsity": zero.detach(),
-                "memory": zero.detach(),
-                "n_supervised": 0,
-            }
+        n_supervised = sup_mask.sum()  # tensor; no host sync
+        zero = logits.sum() * 0.0
 
-        # 1. Next-token cross-entropy (primary signal)
-        ce = self.ce_loss(
+        # 1. Next-token cross-entropy (primary signal). Sum over supervised
+        # tokens / count == the old mean CE, with the same gradients.
+        ce_sum = self.ce_loss(
             logits.reshape(B * L, V),
             targets.reshape(B * L),
         )
+        ce = ce_sum / n_supervised.to(logits.dtype).clamp_min(1.0)
 
         # 2. ADL ponder cost (already scaled in model output)
         ponder = ponder_cost
@@ -129,10 +122,20 @@ class ContinuumLoss(nn.Module):
         # 4. Memory-only prediction auxiliary loss
         memory = self._zero
         if memory_logits is not None and memory_targets is not None:
-            memory = self.ce_loss(
+            mem_sum = self.ce_loss(
                 memory_logits.reshape(B * L, V),
                 memory_targets.reshape(B * L),
             )
+            mem_n = (memory_targets != -100).sum().to(memory_logits.dtype).clamp_min(1.0)
+            memory = mem_sum / mem_n
+
+        # ⚡ QUALITY: z-loss on output logits. PaLM used 1e-4 as a stability
+        # safeguard against output-logit divergence; small-scale proxy work
+        # also found it useful for logit stability. Computed in fp32 for safety.
+        z_loss = self._zero
+        if self.z_loss_weight:
+            z = torch.logsumexp(logits.float(), dim=-1)
+            z_loss = (z * z).mean()
 
         # Combine
         total = (
@@ -140,7 +143,10 @@ class ContinuumLoss(nn.Module):
             + self.ponder_weight * ponder
             + self.sparsity_weight * sparsity
             + self.memory_weight * memory
+            + self.z_loss_weight * z_loss
         )
+        # All-ignore batch -> exact zero total (no sparsity/ponder update).
+        total = torch.where(n_supervised > 0, total, zero)
 
         return {
             "total": total,

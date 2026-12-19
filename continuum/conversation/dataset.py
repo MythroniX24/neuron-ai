@@ -16,6 +16,7 @@ Outputs formatted conversation data ready for tokenization and training.
 import os
 import json
 import random
+import unicodedata
 from typing import List, Dict, Optional, Iterator, Tuple
 from tqdm import tqdm
 
@@ -417,7 +418,7 @@ class BucketBatchSampler:
                 paired.extend(chunk)
         for i in range(0, len(paired), self.batch_size):
             batch = [p[0] for p in paired[i:i + self.batch_size]]
-            if len(batch) == self.batch_size:
+            if batch:
                 yield batch
 
     def __len__(self):
@@ -647,13 +648,28 @@ class ConversationalDataset:
 
     @staticmethod
     def _conversation_key(conversation: List[Dict]) -> str:
-        """Hashable key for exact-duplicate detection (whitespace/case folded)."""
+        """Hashable key for duplicate detection.
+
+        Uses the same canonical text as mix.py: case, punctuation and repeated
+        spaces are ignored, but math operators and Unicode letters/marks stay.
+        """
         import hashlib
+
+        def canonical(text):
+            norm = unicodedata.normalize("NFKC", str(text or "")).lower()
+            chars = []
+            for ch in norm:
+                cat = unicodedata.category(ch)
+                if cat[0] in ("L", "N", "M") or ch.isspace() or ch in "+-*/%=<>^":
+                    chars.append(ch)
+                else:
+                    chars.append(" ")
+            return " ".join("".join(chars).split())
+
         parts = []
         for turn in conversation:
             role = str(turn.get("role", "")).strip().lower()
-            content = " ".join(str(turn.get("content", "")).split()).lower()
-            parts.append(role + ":" + content)
+            parts.append(role + ":" + canonical(turn.get("content", "")))
         return hashlib.sha1("\n".join(parts).encode("utf-8", "ignore")).hexdigest()
 
     def add_sample(self, conversation: List[Dict]):

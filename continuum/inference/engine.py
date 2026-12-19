@@ -305,7 +305,10 @@ def _compile_fast_sample(device: str, enabled: bool = True):
             # Apply penalty only to positive logits (don't push negative further down)
             logits = torch.where(logits > 0, logits * penalty.unsqueeze(0), logits)
 
-        # 3. Temperature scaling
+        # 3. Greedy path: temperature 0 must pick the argmax exactly, not a
+        # near-greedy multinomial draw. Important for maths, code and tool use.
+        if temperature <= 0.0:
+            return logits.argmax(dim=-1, keepdim=True)
         logits = logits / max(temperature, 0.01)
 
         # 4. Top-k filtering

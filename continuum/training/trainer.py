@@ -60,6 +60,7 @@ class ContinuumTrainer:
         adl_train_every: int = 0,  # ⚡ 0 = never (legacy); N = every Nth optimizer step runs full-ADL
         use_swa: bool = False,  # ⚡ average the last epochs' weights (SWA), zero training cost
         swa_last_epochs: int = 2,  # how many final epochs go into the SWA average
+        seq_len_align: int = 32,  # ⚡ pad batch length to this grid for compile shape stability
     ):
         self.model = model
         self.device = device
@@ -104,6 +105,13 @@ class ContinuumTrainer:
 
         self.model.to(device)
         if device == "cuda":
+            # ⚡ Use the fastest safe matmul precision available on this GPU.
+            # On Ampere+ this enables TF32; on Turing (T4) it is a no-op, so
+            # it cannot hurt the target hardware.
+            try:
+                torch.set_float32_matmul_precision("high")
+            except Exception:
+                pass
             # ⚡ cudnn autotuner: benchmarks kernels once per input shape, then reuses.
             # Bucket sampler yields ~a dozen distinct shapes — tiny one-off cost,
             # faster kernels for the entire run.
@@ -116,6 +124,12 @@ class ContinuumTrainer:
         # beats the best single-epoch validation loss.
         self.use_swa = bool(use_swa)
         self.swa_last_epochs = max(1, int(swa_last_epochs))
+        # ⚡ SPEED: bucket batches have hundreds of slightly different lengths;
+        # torch.compile then recompiles until its cache limit and falls back to
+        # eager. Rounding batch length up to a 32-token grid gives ~12 shapes
+        # per curriculum stage. Padding is masked in the loss and PMB readout,
+        # so real-token values stay the same.
+        self.seq_len_align = max(1, int(seq_len_align))
         self._swa_state = None
         self._swa_count = 0
         # ⚡ FIX: store the flag — the notebook checks
@@ -155,6 +169,9 @@ class ContinuumTrainer:
             try:
                 from torch._dynamo import config as _dynamo_config
                 _dynamo_config.capture_scalar_outputs = True
+                # Same limit DDP sets: enough for every aligned length x
+                # fast/full-ADL graph without surprise eager fallback.
+                _dynamo_config.cache_size_limit = 64
                 if mode == "max-autotune":
                     # CUDA graphs OOM at T4 batch sizes; only when asked for.
                     from torch._inductor import config as _inductor_config
@@ -282,6 +299,7 @@ class ContinuumTrainer:
         self.loss_fn = ContinuumLoss(
             vocab_size=_base_model.config.vocab_size,
             pad_token_id=0,
+            z_loss_weight=1e-4,
         )
 
         #        Monitoring
@@ -385,6 +403,7 @@ class ContinuumTrainer:
         seq_len_curriculum: int = 64,
         accumulation_step: int = 1,
         total_accumulation_steps: int = 1,
+        return_loss: Optional[bool] = None,
     ) -> Dict[str, float]:
         """
         Single training step with AMP mixed precision and gradient accumulation.
@@ -394,6 +413,8 @@ class ContinuumTrainer:
             seq_len_curriculum: Current maximum sequence length
             accumulation_step: Current index (1-based) in the accumulation sequence
             total_accumulation_steps: Total number of accumulation steps
+            return_loss: False skips the .item() sync on non-update micro-steps
+                (train() only needs the loss on optimizer steps). None = always.
 
         Returns:
             Dict of loss values for logging
@@ -404,12 +425,6 @@ class ContinuumTrainer:
         # ⚡ Phase 5: Determine optimizer step boundary first (used by LR warmup and logging)
         is_optimizer_step = accumulation_step == total_accumulation_steps
 
-        # ⚡ FIX (skipped steps): the optimizer-step counter, warmup and cosine
-        # scheduler are advanced inside the optimizer-step block below, only
-        # when the weights really update. Previously they ran here, before the
-        # NaN/empty checks, so a skipped final micro-batch moved the LR
-        # schedule forward with no optimizer step.
-
         # ⚡ FIX (curriculum window): the sequence-length curriculum used to
         # cut each sample from the RIGHT ([:, :L]). Chat samples carry the
         # assistant answer at the END, so a short L threw the answer away and
@@ -418,29 +433,75 @@ class ContinuumTrainer:
         # Pick ONE window that ends after the last supervised token of every
         # sample in the batch, so no answer is ever cut, while the window still
         # shrinks to `seq_len_curriculum` for the speed benefit.
-        win_start = self._curriculum_window_start(batch["labels"], seq_len_curriculum)
+        raw_labels = batch["labels"]
+        win_start = self._curriculum_window_start(raw_labels, seq_len_curriculum)
         win_end = win_start + seq_len_curriculum
         input_ids = batch["input_ids"][:, win_start:win_end]
-        labels = batch["labels"][:, win_start:win_end]
+        labels = raw_labels[:, win_start:win_end]
 
-        # ⚡ SPEED: crop the curriculum window on the HOST, then copy only the
-        # crop to the GPU. The old order copied the whole padded batch, then
-        # sliced on the GPU, and `_curriculum_window_start` called .item() on a
-        # GPU tensor — a full device sync on every micro-step. Host-side
-        # cropping transfers less data and needs no sync. Same window, same
-        # tokens, same loss.
-        input_ids = input_ids.to(self.device, non_blocking=True)
-        labels = labels.to(self.device, non_blocking=True)
+        # ⚡ SPEED: check emptiness on the HOST before any GPU work. The old
+        # loss did int((targets != -100).sum()) and the trainer read that back,
+        # a device sync every micro-step. The curriculum window always keeps
+        # the last supervised token, so the host check is exact.
+        if raw_labels.device.type == "cpu":
+            batch_has_supervised = bool((labels != -100).any())
+        else:
+            batch_has_supervised = None
 
-        # Zero gradients at START of accumulation
+        # Zero gradients at START of accumulation (before any early return, so
+        # a skipped first micro-step cannot leave stale grads from last update).
         if accumulation_step == 1:
             self.optimizer.zero_grad(set_to_none=True)  # Faster than zero_grad()
 
+        # ⚡ SPEED: agree on empty batches before the forward pass in DDP, so
+        # every rank skips the same compute. One tiny all-reduce, as before.
+        skip_empty = (batch_has_supervised is False)
+        if self.is_ddp and batch_has_supervised is not None:
+            import torch.distributed as _dist
+            flag = torch.tensor(
+                [1 if batch_has_supervised is False else 0],
+                dtype=torch.int32, device=self.device,
+            )
+            _dist.all_reduce(flag, op=_dist.ReduceOp.MAX)
+            skip_empty = bool(flag[0].item())
+        if skip_empty:
+            return {
+                "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
+                "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
+                "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
+                "empty_batch": 1.0,
+            }
+
+        # ⚡ SPEED: round batch length up to a fixed grid so torch.compile sees
+        # a few shapes, not one per bucket length. Pads have input_id 0 and
+        # label -100: the model excludes them from PMB and the loss, so every
+        # real token gets the same math as the unpadded batch.
+        if self.seq_len_align > 1:
+            total_len = input_ids.shape[1]
+            target_len = min(
+                ((total_len + self.seq_len_align - 1) // self.seq_len_align)
+                * self.seq_len_align,
+                seq_len_curriculum,
+            )
+            if target_len > total_len:
+                pad_n = target_len - total_len
+                input_ids = torch.cat(
+                    [input_ids, input_ids.new_zeros((input_ids.shape[0], pad_n))],
+                    dim=1,
+                )
+                labels = torch.cat(
+                    [labels, labels.new_full((labels.shape[0], pad_n), -100)],
+                    dim=1,
+                )
+
+        # ⚡ SPEED: crop/pad on the HOST, then copy only the final batch to the
+        # GPU. Host-side cropping needs no sync and moves less data.
+        input_ids = input_ids.to(self.device, non_blocking=True)
+        labels = labels.to(self.device, non_blocking=True)
+
         # ⚡ DDP: turn off gradient sync BEFORE forward for every micro-step
         # except the last one of an accumulation group. DDP reads this flag in
-        # forward() (where it arms the unused-parameter hook), so setting it
-        # only before backward was too late and forced DDP to trace the graph
-        # on every micro-step. Restored on every exit path below.
+        # forward(), so setting it only before backward was too late.
         _skip_sync = self.is_ddp and not is_optimizer_step
         if _skip_sync:
             self.model.require_backward_grad_sync = False
@@ -506,34 +567,16 @@ class ContinuumTrainer:
         # everything was fine), making the NEXT step more likely to overflow!
         # Instead, we just skip this step. On the next normal step, the scaler's
         # built-in inf/nan detection will handle scale reduction if needed.
-        n_supervised = losses.get("n_supervised", 1)
-        locally_empty = isinstance(n_supervised, int) and n_supervised == 0
-        locally_nan = (not locally_empty) and not bool(torch.isfinite(loss_for_backward))
-        skip_empty = locally_empty
+        locally_nan = not bool(torch.isfinite(loss_for_backward))
         skip_nan = locally_nan
-
         if self.is_ddp:
             import torch.distributed as _dist
             flag = torch.tensor(
-                [1 if locally_empty else 0, 1 if locally_nan else 0],
+                [1 if locally_nan else 0],
                 dtype=torch.int32, device=input_ids.device,
             )
             _dist.all_reduce(flag, op=_dist.ReduceOp.MAX)
-            skip_empty = bool(flag[0].item())
-            skip_nan = bool(flag[1].item())
-
-        # ⚡ FIX: report batches with zero supervised tokens separately — they
-        # are a curriculum artefact, not a numerical failure, and the epoch
-        # average must not count them as a 0.0 loss.
-        if skip_empty:
-            if _skip_sync:
-                self.model.require_backward_grad_sync = True
-            return {
-                "loss": 0.0, "ce_loss": 0.0, "ponder_cost": 0.0,
-                "sparsity_loss": 0.0, "memory_loss": 0.0, "n_loops": 0.0,
-                "lr": self.optimizer.param_groups[0]["lr"], "throughput": 0.0,
-                "empty_batch": 1.0,
-            }
+            skip_nan = bool(flag[0].item())
 
         if skip_nan:
             # Log warning so user knows NaN was detected and handled
@@ -573,7 +616,9 @@ class ContinuumTrainer:
                 self.scaler.unscale_(self.optimizer)
 
             # Gradient clipping
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.max_grad_norm, foreach=True
+            )
 
             # ⚡ AMP: Optimizer step with scaler
             if self.scaler is not None:
@@ -606,8 +651,11 @@ class ContinuumTrainer:
         should_log = is_optimizer_step and self.global_step % self.log_interval == 0
         gamma_monitor = self._monitor_gamma_gates() if should_log else {}
 
-        # loss is always needed for epoch averaging — one .item() is unavoidable
-        loss_val = losses["total"].item()
+        # ⚡ SPEED: only sync for the loss value on optimizer steps (or when
+        # the caller asks, e.g. the speed probe). Non-update micro-steps return
+        # 0.0 and train() ignores them for the epoch average.
+        want_loss = True if return_loss is None else bool(return_loss)
+        loss_val = losses["total"].item() if (want_loss or should_log) else 0.0
 
         if should_log:
             return {
@@ -921,6 +969,7 @@ class ContinuumTrainer:
                     seq_len_curriculum=seq_len,
                     accumulation_step=accum_idx,
                     total_accumulation_steps=group_size,
+                    return_loss=accum_idx == grad_accum_steps,
                 )
                 # ⚡ FIX: NaN-skip steps return loss 0.0 sentinel — excluding them
                 # keeps epoch_loss an honest average instead of diluting with 0.0.

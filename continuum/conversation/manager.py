@@ -146,8 +146,10 @@ class ConversationManager:
             prompt = self.conversation.get_prompt(add_generation_prompt=True)
 
         gen_kwargs = dict(
-            max_new_tokens=max_new_tokens or self.max_new_tokens,
-            temperature=temperature or self.temperature,
+            max_new_tokens=max_new_tokens if max_new_tokens is not None else self.max_new_tokens,
+            # ⚡ QUALITY: temperature=0.0 is a valid greedy request. The old
+            # `temperature or self.temperature` replaced 0.0 with 0.7.
+            temperature=self.temperature if temperature is None else temperature,
             top_k=kwargs.get("top_k", self.top_k),
             top_p=kwargs.get("top_p", self.top_p),
             repetition_penalty=kwargs.get("repetition_penalty", self.repetition_penalty),
@@ -245,8 +247,8 @@ class ConversationManager:
         collected_tokens = []
         for token in self.engine.generate(
             prompt,
-            max_new_tokens=max_new_tokens or self.max_new_tokens,
-            temperature=temperature or self.temperature,
+            max_new_tokens=max_new_tokens if max_new_tokens is not None else self.max_new_tokens,
+            temperature=self.temperature if temperature is None else temperature,
             top_k=kwargs.get("top_k", self.top_k),
             top_p=kwargs.get("top_p", self.top_p),
             repetition_penalty=kwargs.get("repetition_penalty", self.repetition_penalty),

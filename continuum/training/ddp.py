@@ -81,7 +81,7 @@ DEFAULTS = {
     "num_workers": 2,
     "prefetch_factor": 4,  # batches queued per loader worker (GPU never starves)
     "log_interval": 50,
-    "max_seq_len": 1024,
+    "max_seq_len": 512,  # same as the notebook v4 cache (seq_len_end=384)
     "backend": None,  # nccl on GPU, gloo on CPU
     "ddp_timeout_min": 30,  # process-group timeout; 10 min (torch default) is tight on T4
     # ⚡ SPEED: compile each rank's training forward (torch.compile, default
@@ -266,7 +266,7 @@ def ensure_dataset(cfg):
     if cache and os.path.exists(cache):
         return cache
     tokenizer = ContinuumTokenizer.load(cfg["tokenizer"])
-    ds = ConversationalDataset(tokenizer, max_seq_len=cfg.get("max_seq_len", 1024))
+    ds = ConversationalDataset(tokenizer, max_seq_len=cfg.get("max_seq_len", 512))
     if cfg.get("jsonl"):
         ds.load_from_jsonl(cfg["jsonl"], max_samples=cfg.get("max_samples"))
         if not ds.samples:
@@ -345,7 +345,11 @@ def _train_rank(rank, world_size, cfg, device, backend):
     ddp_model = torch.nn.parallel.DistributedDataParallel(
         model, device_ids=[rank] if backend == "nccl" else None,
         output_device=rank if backend == "nccl" else None,
-        find_unused_parameters=True,
+        # ⚡ SPEED: the fast forward path multiplies the halting head and PMB
+        # write parameters by 0.0 (ContinuumModel._fast_path_zero_anchor), so
+        # every parameter gets a gradient (possibly zero) and DDP no longer
+        # needs a graph walk for unused parameters on every step. Same grads.
+        find_unused_parameters=False,
         # ⚡ SPEED: all-reduce straight out of the gradient buckets (no extra
         # copy per parameter) and skip the per-forward buffer broadcast — every
         # rank starts from the same weights and no buffer changes in forward.
@@ -531,12 +535,14 @@ def main():
     p.add_argument("--dataset-cache", required=True)
     p.add_argument("--jsonl", help="Build the cache from this JSONL if missing")
     p.add_argument("--checkpoint-dir", default="checkpoints")
-    p.add_argument("--epochs", type=int, default=8)
-    p.add_argument("--batch-size", type=int, default=24)
-    p.add_argument("--grad-accum", type=int, default=4)
-    p.add_argument("--seq-len-start", type=int, default=64)
-    p.add_argument("--seq-len-end", type=int, default=128)
-    p.add_argument("--num-workers", type=int, default=2)
+    # CLI defaults must match DEFAULTS above; otherwise argparse silently
+    # overrides the tuned recipe (e.g. old 64→128 cut most answers in half).
+    p.add_argument("--epochs", type=int, default=DEFAULTS["epochs"])
+    p.add_argument("--batch-size", type=int, default=DEFAULTS["batch_size"])
+    p.add_argument("--grad-accum", type=int, default=DEFAULTS["grad_accum"])
+    p.add_argument("--seq-len-start", type=int, default=DEFAULTS["seq_len_start"])
+    p.add_argument("--seq-len-end", type=int, default=DEFAULTS["seq_len_end"])
+    p.add_argument("--num-workers", type=int, default=DEFAULTS["num_workers"])
     a = p.parse_args()
     launch({
         "tier": a.tier, "tokenizer": a.tokenizer,

@@ -225,6 +225,8 @@ def _build_max_model(checkpoint_path: str):
 def _target_vocab(checkpoint_path: str) -> int:
     """Vocabulary size the draft model must share with the target model."""
     ckpt = _read_checkpoint(checkpoint_path)
+    if not isinstance(ckpt, dict):
+        return 16000
     cfg = ckpt.get("config") if isinstance(ckpt, dict) else None
     return cfg.vocab_size if cfg is not None else 16000
 

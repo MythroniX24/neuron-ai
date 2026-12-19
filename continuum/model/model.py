@@ -75,6 +75,8 @@ class ContinuumConfig:
 
         # Regularization
         dropout: float = 0.0,
+        # Attention stability
+        qk_norm: bool = True,
         # Tokenizer
         eos_token_id: int = 2,
     ):
@@ -107,6 +109,7 @@ class ContinuumConfig:
         self.chunk_size = chunk_size
 
         self.dropout = dropout
+        self.qk_norm = qk_norm
         self.eos_token_id = eos_token_id
 
         # Vision (optional)
@@ -284,6 +287,11 @@ class ContinuumModel(nn.Module):
 
         # ---- Final norm ----
         self.final_norm = RMSNorm(config.d_model)
+        # Non-persistent runtime zero used by the DDP zero-gradient anchor.
+        # A buffer (not a literal 0.0) keeps the multiply in the compiled graph,
+        # so backward still returns a zero grad tensor for the halting/PMB-write
+        # parameters instead of dropping the edge. Not saved in state_dict.
+        self.register_buffer("_zero_ponder_bias", torch.zeros(()), persistent=False)
 
         # ---- Vision Encoder (optional) ----
         self.vision_encoder = None
@@ -347,6 +355,7 @@ class ContinuumModel(nn.Module):
                     n_anchors=config.n_anchors,
                     n_static_anchors=config.n_static_anchors,
                     dropout=config.dropout,
+                    qk_norm=getattr(config, "qk_norm", True),
                 )
                 self._anchor_built += 1
             else:
@@ -840,20 +849,28 @@ class ContinuumModel(nn.Module):
             if inv is not None:
                 inv()
 
-    def _get_pmb_readouts(self, x: torch.Tensor) -> torch.Tensor:
+    def _get_pmb_readouts(self, x: torch.Tensor,
+                          valid_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Fetch PMB readouts using the actual content tokens as query.
 
         ⚡ FIX (PMB readout): the old query was x[:, 0, :] — the BOS/embedding
-        of the FIRST token. Every sample starts with <bos>, so the memory bank
-        was always read with the same constant query (and in a chat prompt the
-        first token is <bos>, not the user's words). We now pool the real
-        content tokens (skip position 0 when the sequence is longer than one
-        token). The sequential forward() uses the same helper on the full
-        [B, L, d] tensor, so parallel and sequential paths stay identical.
+        of the FIRST token. We pool the real content tokens (skip position 0).
+        ⚡ QUALITY (padding): batches are padded to a rectangle, so the old
+        mean included pad tokens and every padded batch read memory with a
+        different query than the unpadded sample. `valid_mask` (input_ids != 0)
+        now excludes pads from the mean. With no padding this is exactly the
+        old mean, so inference and existing checkpoints keep the same math.
         """
         if x.dim() == 3:
             if x.shape[1] > 1:
-                query = x[:, 1:, :].mean(dim=1)
+                content = x[:, 1:, :]
+                if valid_mask is not None and valid_mask.shape[1] >= x.shape[1]:
+                    mask = valid_mask[:, 1:x.shape[1]].to(dtype=content.dtype)
+                    counts = mask.sum(dim=1, keepdim=True)
+                    pooled = (content * mask.unsqueeze(-1)).sum(dim=1) / counts.clamp_min(1.0)
+                    query = torch.where(counts > 0, pooled, x[:, 0, :])
+                else:
+                    query = content.mean(dim=1)
             else:
                 query = x[:, 0, :]
         else:
@@ -933,7 +950,7 @@ class ContinuumModel(nn.Module):
         # chunk so the attention anchors stay identical to the training path,
         # which computes them once from the first token of the sequence.
         if pmb_readouts is None:
-            pmb_readouts = self._get_pmb_readouts(x)
+            pmb_readouts = self._get_pmb_readouts(x, valid_mask=(token_ids != 0))
 
         total_loops = 0
         total_ponder = torch.tensor(0.0, device=device)
@@ -976,9 +993,28 @@ class ContinuumModel(nn.Module):
             "glt_states": glt_states,
             "window_caches": window_caches,
             "n_loops": avg_loops,
-            "ponder_cost": total_ponder / max(seq_len, 1),
+            "ponder_cost": total_ponder / max(seq_len, 1) + self._fast_path_zero_anchor(),
             "pmb_readouts": pmb_readouts,
         }
+
+    def _fast_path_zero_anchor(self) -> torch.Tensor:
+        """Graph-connected exact zero for parameters unused on the fast path.
+
+        ⚡ SPEED (DDP): the halting head is skipped on core_max_loops=1 steps
+        and PMB.W_update is only used by the external memory write. DDP's
+        find_unused_parameters=True graph walk cost time on every step.
+        Multiplying their parameter sums by 0.0 gives them a zero gradient,
+        so every parameter is 'used' and DDP can disable that walk. The loss
+        value and all non-zero gradients are unchanged.
+        """
+        total = None
+        for p in (self.pmb.write_scale,
+                  *self.pmb.W_update.parameters(),
+                  *self.halting_head.parameters()):
+            total = p.sum() if total is None else total + p.sum()
+        if total is None:
+            total = self.final_norm.scale.sum()
+        return total * self._zero_ponder_bias.to(device=total.device, dtype=total.dtype)
 
     def forward_parallel(
         self,
@@ -1005,8 +1041,11 @@ class ContinuumModel(nn.Module):
         """
         # Embed tokens, then delegate to shared embeddings→logits pipeline
         embeddings = self.embedding.embed(token_ids)
-        return self._forward_from_embeddings(embeddings, core_max_loops=core_max_loops,
-                                            pmb_readouts=pmb_readouts)
+        return self._forward_from_embeddings(
+            embeddings, core_max_loops=core_max_loops,
+            pmb_readouts=pmb_readouts,
+            valid_mask=(token_ids != 0),
+        )
 
 
     def _forward_from_embeddings(
@@ -1014,6 +1053,7 @@ class ContinuumModel(nn.Module):
         embeddings: torch.Tensor,
         core_max_loops: Optional[int] = None,
         pmb_readouts: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Internal: Run stages starting from pre-computed embeddings.
@@ -1042,7 +1082,7 @@ class ContinuumModel(nn.Module):
 
         # Get PMB readouts (reuse caller-provided ones for incremental passes)
         if pmb_readouts is None:
-            pmb_readouts = self._get_pmb_readouts(embeddings)
+            pmb_readouts = self._get_pmb_readouts(embeddings, valid_mask=valid_mask)
 
         # === STAGE 1: Parallel Perception ===
         x, glt_states, window_caches = self._run_stage_parallel(
@@ -1117,7 +1157,7 @@ class ContinuumModel(nn.Module):
             "glt_states": glt_states,
             "window_caches": window_caches,
             "n_loops": avg_loops,
-            "ponder_cost": total_ponder / max(seq_len, 1),
+            "ponder_cost": total_ponder / max(seq_len, 1) + self._fast_path_zero_anchor(),
             "pmb_readouts": pmb_readouts,
         }
 

@@ -29,7 +29,8 @@ def _math_problem(rng: random.Random):
     """Return (question, expression, result_text, final_answer)."""
     kind = rng.choice([
         "percent", "multiply", "divide", "add", "subtract", "power",
-        "sqrt", "average", "total_cost", "fraction",
+        "sqrt", "average", "total_cost", "fraction", "multi_step",
+        "discount", "sum_list", "travel",
     ])
     if kind == "percent":
         p = rng.choice([5, 10, 12, 15, 20, 25, 30, 40, 50, 75])
@@ -103,6 +104,33 @@ def _math_problem(rng: random.Random):
         q = f"A shop sells one item for {price} rupees. What is the cost of {qty} {item}?"
         expr = f"{price}*{qty}"
         final = f"{qty} {item} cost {{r}} rupees."
+    elif kind == "multi_step":
+        a = rng.randint(5, 60)
+        b = rng.randint(3, 25)
+        c = rng.randint(2, 200)
+        q = rng.choice([
+            f"A box has {a} items. Rohan buys {b} boxes and gets {c} extra items. How many items does he have?",
+            f"A shop earns {a} rupees per sale for {b} sales, plus {c} rupees in tips. What is the total?",
+        ])
+        expr = f"{a}*{b}+{c}"
+        final = f"The total is {{r}}."
+    elif kind == "discount":
+        price = rng.randint(100, 5000)
+        pct = rng.choice([5, 10, 15, 20, 25, 30, 40, 50])
+        q = f"A shirt costs {price} rupees. What is its price after a {pct}% discount?"
+        expr = f"{price}-{price}*{pct}/100"
+        final = f"The price after discount is {{r}} rupees."
+    elif kind == "sum_list":
+        nums = [rng.randint(10, 999) for _ in range(4)]
+        q = f"What is the sum of {nums[0]}, {nums[1]}, {nums[2]} and {nums[3]}?"
+        expr = "+".join(str(x) for x in nums)
+        final = f"The sum is {{r}}."
+    elif kind == "travel":
+        speed = rng.randint(20, 120)
+        hours = rng.randint(2, 12)
+        q = f"A car travels at {speed} km per hour for {hours} hours. How far does it go?"
+        expr = f"{speed}*{hours}"
+        final = f"The car travels {{r}} km."
     else:  # fraction
         b = rng.choice([2, 3, 4, 5, 8, 10])
         a = rng.randint(1, b - 1)
@@ -245,6 +273,13 @@ def generate_memory_conversations(n: int, seed: int = 4321) -> List[Dict]:
                 ("user", "What is my name?"),
                 ("assistant", f"Your name is {name}."),
             ]
+        # Ask about the lucky number too, so it is a real memory task instead
+        # of dead context the model is told to ignore.
+        if rng.random() < 0.7:
+            turns.extend([
+                ("user", "What is my lucky number?"),
+                ("assistant", f"Your lucky number is {lucky}."),
+            ])
         out.append(_conv(*turns))
     return out
 
@@ -278,11 +313,21 @@ def generate_coding_conversations(n: int, seed: int = 2468) -> List[Dict]:
                 ("assistant", f'Use: print("{word}{suffix}")'),
             ))
         elif kind == 3:
-            name = rng.choice(["add", "sum", "double", "square", "cube", "neg", "inc", "dec"])
+            op = rng.choice(["add", "subtract", "multiply", "maximum", "minimum"])
             k = rng.randint(1, 50)
+            if op == "add":
+                desc, body = "returns the sum of a and b", "return a + b"
+            elif op == "subtract":
+                desc, body = "returns a minus b", "return a - b"
+            elif op == "multiply":
+                desc, body = "returns the product of a and b", "return a * b"
+            elif op == "maximum":
+                desc, body = "returns the larger of a and b", "return a if a > b else b"
+            else:
+                desc, body = "returns the smaller of a and b", "return a if a < b else b"
             out.append(_conv(
-                ("user", f"Write a Python function named {name}_{k} that takes x and returns x."),
-                ("assistant", f"def {name}_{k}(x):\n    return x"),
+                ("user", f"Write a Python function named {op}_{k}(a, b) that {desc}."),
+                ("assistant", f"def {op}_{k}(a, b):\n    {body}"),
             ))
         elif kind == 4:
             n = rng.randint(2, 12)
@@ -317,35 +362,92 @@ def generate_coding_conversations(n: int, seed: int = 2468) -> List[Dict]:
 # Hindi / Hinglish + refusals
 # ============================================================================
 
+_HINDI_QA = [
+    ("Namaste ka matlab kya hai?", "Namaste ka matlab hello hota hai."),
+    ("Aap kaise hain?", "Main theek hoon, dhanyavaad."),
+    ("Bharat ki rajdhani kya hai?", "Bharat ki rajdhani New Delhi hai."),
+    ("Bharat ki rajdhani kahan hai?", "Bharat ki rajdhani New Delhi hai."),
+    ("Aap ka naam kya hai?", "Mera naam Continuum hai."),
+    ("Aapka naam kya hai?", "Mera naam Continuum hai."),
+    ("Tum kaun ho?", "Main Continuum hoon, ek madadgaar AI assistant."),
+    ("Subah ko English me kya kehte hain?", "Subah ko English me morning kehte hain."),
+    ("Raat ko English me kya kehte hain?", "Raat ko English me night kehte hain."),
+    ("Dhanyavaad ka matlab kya hai?", "Dhanyavaad ka matlab thank you hota hai."),
+    ("Shukriya ka matlab kya hai?", "Shukriya ka matlab thank you hota hai."),
+    ("Alvida ka matlab kya hai?", "Alvida ka matlab goodbye hota hai."),
+    ("Hindi me hello ko kya kehte hain?", "Hindi me hello ko namaste kehte hain."),
+    ("English me namaste ko kya kehte hain?", "English me namaste ko hello kehte hain."),
+    ("Ek hafte me kitne din hote hain?", "Ek hafte me saat din hote hain."),
+    ("Ek saal me kitne mahine hote hain?", "Ek saal me barah mahine hote hain."),
+    ("Ek saal me kitne din hote hain?", "Ek saal me 365 din hote hain."),
+    ("Ek din me kitne ghante hote hain?", "Ek din me chaubees ghante hote hain."),
+    ("Ek ghante me kitne minute hote hain?", "Ek ghante me saath minute hote hain."),
+    ("Ek minute me kitne second hote hain?", "Ek minute me saath second hote hain."),
+    ("Paani kitne degree par jamta hai?", "Paani zero degree Celsius par jamta hai."),
+    ("Paani kitne degree par ubalta hai?", "Paani sau degree Celsius par ubalta hai."),
+    ("Sooraj kis disha me ugta hai?", "Sooraj poorv disha me ugta hai."),
+    ("Sooraj kis disha me doobta hai?", "Sooraj paschim disha me doobta hai."),
+    ("Python me print kaise karte hain?", "Python me print('Namaste') likhte hain."),
+    ("Taj Mahal kis desh me hai?", "Taj Mahal Bharat me hai."),
+    ("Ganga nadi kahan behti hai?", "Ganga nadi Bharat me behti hai."),
+    ("Aap kaun si bhasha samajhte hain?", "Main Hindi, Hinglish aur English samajhta hoon."),
+    ("Kya aap madad kar sakte hain?", "Haan, main aapki madad kar sakta hoon."),
+    ("Mera sawal suna?", "Haan, main sun raha hoon."),
+    ("What does namaste mean?", "Namaste means hello."),
+    ("What does dhanyavaad mean?", "Dhanyavaad means thank you."),
+    ("Which language is spoken in India?", "Hindi and English are widely spoken in India."),
+]
+
+
 def generate_hindi_refusal_conversations(n: int, seed: int = 1357) -> List[Dict]:
     rng = random.Random(seed)
     out = []
     for _ in range(n):
-        kind = rng.choice(["hindi_qa", "hinglish_math", "unknown", "refusal"])
-        if kind == "hindi_qa":
-            q, a = rng.choice([
-                ("Namaste ka matlab kya hai?", "Namaste ka matlab hello hota hai."),
-                ("Aap kaise hain?", "Main theek hoon, dhanyavaad."),
-                ("Bharat ki rajdhani kya hai?", "Bharat ki rajdhani New Delhi hai."),
-                ("Aap ka naam kya hai?", "Mera naam Continuum hai."),
-                ("Subah ko English me kya kehte hain?", "Subah ko English me morning kehte hain."),
-                ("Dhanyavaad ka matlab kya hai?", "Dhanyavaad ka matlab thank you hota hai."),
-            ])
-            # Add variety with a number-specific twin so repeated calls stay unique.
-            n1 = rng.randint(1, 9)
-            if rng.random() < 0.5:
-                q2 = f"{q} (sawal {n1})"
-                out.append(_conv(("user", q2), ("assistant", a)))
+        roll = rng.random()
+        if roll < 0.28:
+            # Usually 2-3 different short Q&A turns. Natural multi-turn Hindi
+            # data, and enough combinations that dedupe keeps most of the
+            # bucket (the old '(sawal N)' suffix was unnatural filler).
+            n_pairs = 3 if rng.random() < 0.55 else (2 if rng.random() < 0.55 else 1)
+            picks = rng.sample(range(len(_HINDI_QA)), n_pairs)
+            prefix = rng.choice(["", "Namaste. ", "Hi, ", "Kripya batao: "])
+            turns = []
+            for j, idx in enumerate(picks):
+                q, a = _HINDI_QA[idx]
+                if j == 0:
+                    q = prefix + q
+                elif j == 1:
+                    q = "Aur ek baat batao: " + q
+                else:
+                    q = "Ek aur sawal: " + q
+                turns.extend([("user", q), ("assistant", a)])
+            out.append(_conv(*turns))
+        elif roll < 0.68:
+            op = rng.choice(["add", "sub", "mul"])
+            if op == "add":
+                a, b = rng.randint(10, 999), rng.randint(10, 999)
+                q = rng.choice([
+                    f"{a} aur {b} ka jod kya hai?",
+                    f"{a} me {b} jodo to kitna hoga?",
+                ])
+                ans = f"Jod {a + b} hai."
+            elif op == "sub":
+                a = rng.randint(100, 999)
+                b = rng.randint(10, a - 10)
+                q = rng.choice([
+                    f"{a} me se {b} ghatao to kitna bachega?",
+                    f"{a} aur {b} ka antar kya hai?",
+                ])
+                ans = f"Antar {a - b} hai."
             else:
-                out.append(_conv(("user", q), ("assistant", a)))
-        elif kind == "hinglish_math":
-            a, b = rng.randint(10, 999), rng.randint(10, 999)
-            q = rng.choice([
-                f"{a} aur {b} ka jod kya hai?",
-                f"{a} me {b} jodo to kitna hoga?",
-            ])
-            out.append(_conv(("user", q), ("assistant", f"Jod {a + b} hai.")))
-        elif kind == "unknown":
+                a, b = rng.randint(2, 99), rng.randint(2, 20)
+                q = rng.choice([
+                    f"{a} ko {b} se guna karo to kitna hoga?",
+                    f"{a} aur {b} ka guna kya hai?",
+                ])
+                ans = f"Guna {a * b} hai."
+            out.append(_conv(("user", q), ("assistant", ans)))
+        elif roll < 0.86:
             thing = rng.choice(["Mars", "Atlantis", "El Dorado", "Narnia", "a flying city"])
             k = rng.randint(1, 9999)
             q = rng.choice([
@@ -418,8 +520,8 @@ def generate_general_conversations(n: int, seed: int = 5555) -> List[Dict]:
         greet = rng.choice(greetings)
         who = rng.choice(names) if rng.random() < 0.5 else ""
         text = f"{greet}{who + ', ' if who else ''}{q}"
-        if i >= len(_GENERAL_QA) * len(greetings):
-            text = f"{text} (item {i + 1})"
+        # No synthetic '(item N)' suffix: once natural variants run out, stop
+        # (mix.py dedupes) instead of teaching filler text.
         key = (text.lower(), a.lower())
         if key in seen:
             continue
@@ -469,6 +571,28 @@ _FACTS = [
     ("How many minutes are in an hour?", "60"),
     ("How many sides does a triangle have?", "three"),
     ("How many sides does a square have?", "four"),
+    ("What is the capital of Russia?", "Moscow"),
+    ("What is the capital of China?", "Beijing"),
+    ("What is the capital of Brazil?", "Brasilia"),
+    ("What is the capital of Egypt?", "Cairo"),
+    ("What is the capital of Nepal?", "Kathmandu"),
+    ("What is the largest ocean on Earth?", "the Pacific Ocean"),
+    ("Which planet is known as the Red Planet?", "Mars"),
+    ("Which planet is known as the Blue Planet?", "Earth"),
+    ("What is the closest star to Earth?", "the Sun"),
+    ("How many bones are in the adult human body?", "206"),
+    ("What is the largest mammal in the world?", "the blue whale"),
+    ("What is the smallest prime number?", "2"),
+    ("What is the value of pi to two decimal places?", "3.14"),
+    ("How many players are on a football team on the field?", "eleven"),
+    ("What is the plural of goose?", "geese"),
+    ("What is the past tense of go?", "went"),
+    ("What is the opposite of early?", "late"),
+    ("What is the opposite of strong?", "weak"),
+    ("What is the chemical symbol for oxygen?", "O"),
+    ("What is the chemical symbol for carbon?", "C"),
+    ("What is the largest desert in the world?", "Antarctica"),
+    ("Which continent is the Sahara Desert in?", "Africa"),
 ]
 
 

@@ -16,9 +16,12 @@ is filled from the other sources or synthetic data, so the mix always builds.
 
 import hashlib
 import random
+import re
+import unicodedata
 from typing import Dict, List, Optional
 
 from continuum.conversation import synthetic
+from continuum.tools.calculator import execute_calc, extract_calc_calls
 
 BUCKETS = [
     ("tool_math", 0.25),
@@ -31,34 +34,90 @@ BUCKETS = [
 ]
 
 
+def _canonical_text(text: str) -> str:
+    """Case/punctuation/space-insensitive text for duplicate detection.
+
+    Keeps letters, numbers, combining marks (Devanagari matras) and math
+    operators, so '2+2' and '22' stay different while 'Hello!' and 'hello.'
+    collapse to the same key.
+    """
+    norm = unicodedata.normalize("NFKC", str(text or "")).lower()
+    chars = []
+    for ch in norm:
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N", "M") or ch.isspace() or ch in "+-*/%=<>^":
+            chars.append(ch)
+        else:
+            chars.append(" ")
+    return " ".join("".join(chars).split())
+
+
 def _key(conv: List[Dict]) -> str:
     parts = []
     for turn in conv:
         role = str(turn.get("role", "")).strip().lower()
-        content = " ".join(str(turn.get("content", "")).split()).lower()
-        parts.append(role + ":" + content)
+        parts.append(role + ":" + _canonical_text(turn.get("content", "")))
     return hashlib.sha1("\n".join(parts).encode("utf-8", "ignore")).hexdigest()
+
+
+_JUNK_MARKERS = (
+    "lorem ipsum", "[insert", "your answer here", "placeholder text",
+    "<html", "<script", "</div>", "<body",
+)
+_REPEATED_WORD = re.compile(r"\b(\w+)(?:\s+\1){11,}\b")
 
 
 def _clean(conv: List[Dict], max_total_chars: int = 2000,
            max_answer_chars: int = 1400) -> Optional[List[Dict]]:
+    """Drop malformed, unsafe, duplicate-like or low-value conversations.
+
+    Tool turns are accepted only when they match the calculator result for the
+    preceding assistant calc(...) call, so unverifiable tool traces never enter
+    training. These filters improve reply quality without changing the mix.
+    """
     out = []
     total = 0
+    has_user = False
+    has_assistant = False
     for turn in conv:
         role = str(turn.get("role", "")).strip().lower()
         content = str(turn.get("content", "")).strip()
         if role not in ("system", "user", "assistant", "tool") or not content:
             return None
+        # Control characters (except newline/tab) are never useful training text.
+        if any((ord(ch) < 9) or (13 < ord(ch) < 32) for ch in content):
+            return None
         low = content.lower()
-        if "<html" in low or "<script" in low or "</div>" in low or "<body" in low:
-            return None  # drop HTML junk
+        if any(marker in low for marker in _JUNK_MARKERS):
+            return None
+        if role == "tool":
+            if not out or out[-1]["role"] != "assistant":
+                return None
+            calls = extract_calc_calls(out[-1]["content"])
+            if not calls or content != execute_calc(calls[-1][0]):
+                return None
+        if role == "assistant":
+            has_assistant = True
+            if len(content) < 2:
+                return None
+            prev_user = next((t["content"] for t in reversed(out)
+                              if t["role"] == "user"), None)
+            if prev_user is not None and _canonical_text(content) == _canonical_text(prev_user):
+                return None  # answer just parrots the question
+            if _REPEATED_WORD.search(low):
+                return None  # degenerate loop
+            words = low.split()
+            if len(words) >= 30 and len(set(words)) / len(words) < 0.18:
+                return None  # low-diversity / repetitive output
+        if role == "user":
+            has_user = True
         if role == "assistant" and len(content) > max_answer_chars:
             return None
         total += len(content)
         if total > max_total_chars:
             return None
         out.append({"role": role, "content": content})
-    if len(out) < 2:
+    if len(out) < 2 or not has_user or not has_assistant:
         return None
     return out
 
