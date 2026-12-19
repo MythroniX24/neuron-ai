@@ -1110,25 +1110,45 @@ class ContinuumInference:
         self.model.pmb.reset()
         return "Conversation started."
 
-    def _maybe_write_pmb(self):
-        """
-        Write a summary of recent conversation tokens into the Persistent Memory Bank.
+    def write_pmb_from_tokens(self, token_ids: List[int]):
+        """Write a summary of content tokens into the Persistent Memory Bank.
 
-        ⚡ FIX: pmb.write() existed but was NEVER called anywhere in production code —
-        the bank was read on every forward pass yet never updated, so "persistent
-        memory" persisted nothing. Now, every config.chunk_size tokens, we pool the
-        embeddings of the recent chunk and apply the gated content-addressed update.
-        The slots ride along with conversation state via serialize_state()/deserialize_state().
+        ⚡ FIX (PMB writes): the old write pooled raw token ids every 64 tokens
+        IN THE MIDDLE of generation, including special markers (BOS, <|end|>,
+        <|assistant|> ...). That polluted the slots with control tokens and
+        updated memory before a turn finished. Now the manager calls this once
+        per finished turn with the turn's token ids; special/chat tokens are
+        skipped and only the last chunk of real content is pooled.
+        """
+        if not hasattr(self.model, "pmb") or not token_ids:
+            return
+        special_ids = {0, 1, 2}
+        tok = getattr(self, "tokenizer", None)
+        if tok is not None:
+            special_ids.update(getattr(tok, "special_tokens", {}).values())
+        content_ids = [int(t) for t in token_ids if int(t) not in special_ids]
+        if not content_ids:
+            return
+        chunk = int(getattr(self.model.config, "chunk_size", 64) or 64)
+        content_ids = content_ids[-chunk:]
+        recent = torch.tensor([content_ids], device=self.device, dtype=torch.long)
+        summary = self.model.embedding.embed(recent).mean(dim=1)  # [1, d_model]
+        with torch.no_grad():
+            self.model.pmb.write(summary.detach())
+
+    def _maybe_write_pmb(self):
+        """Write a summary of recent conversation tokens into the PMB.
+
+        Kept for direct callers/tests: fires when the token count is a multiple
+        of config.chunk_size. ConversationManager uses write_pmb_from_tokens()
+        once per finished turn instead of writing mid-generation.
         """
         if not hasattr(self.model, "pmb") or not self.conversation_tokens:
             return
         chunk = int(getattr(self.model.config, "chunk_size", 64) or 64)
         if len(self.conversation_tokens) % chunk != 0:
             return
-        recent_ids = self.conversation_tokens[-chunk:]
-        recent = torch.tensor([recent_ids], device=self.device, dtype=torch.long)
-        summary = self.model.embedding.embed(recent).mean(dim=1)  # [1, d_model]
-        self.model.pmb.write(summary)
+        self.write_pmb_from_tokens(self.conversation_tokens[-chunk:])
 
     def _hit_stop_sequence(self, gen_ids: List[int]) -> bool:
         """True if the generated id list now ENDS with any stop-marker sequence
@@ -1298,7 +1318,6 @@ class ContinuumInference:
             generated_buf[actual_count] = token_id_val
             actual_count += 1
             self.conversation_tokens.append(int(token_id_val))
-            self._maybe_write_pmb()
 
             # Early exit on EOS (simple, fast, unavoidable for autoregressive)
             if token_id_val == eos_id:
@@ -1415,7 +1434,6 @@ class ContinuumInference:
             generated_buf[actual_count] = token_id_val
             actual_count += 1
             self.conversation_tokens.append(int(token_id_val))
-            self._maybe_write_pmb()
 
             # ⚡ FIX: chat-marker stop detection BEFORE yielding — the marker
             # tokens themselves (e.g. '<|end|>') must never reach the client

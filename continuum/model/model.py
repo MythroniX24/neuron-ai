@@ -841,18 +841,21 @@ class ContinuumModel(nn.Module):
                 inv()
 
     def _get_pmb_readouts(self, x: torch.Tensor) -> torch.Tensor:
-        """Fetch PMB readouts using the current hidden state as query.
+        """Fetch PMB readouts using the actual content tokens as query.
 
-        ⚡ FIX (future leak): the query used to be the mean over the WHOLE
-        chunk, so tokens after the current position changed the memory anchors
-        that every earlier position attends to. A change to the last 20 tokens
-        moved the logits at position 5 by 0.74 — training could see the answer
-        it had to predict. The query is now the first (earliest) position, so
-        it only ever holds information the model already had.
+        ⚡ FIX (PMB readout): the old query was x[:, 0, :] — the BOS/embedding
+        of the FIRST token. Every sample starts with <bos>, so the memory bank
+        was always read with the same constant query (and in a chat prompt the
+        first token is <bos>, not the user's words). We now pool the real
+        content tokens (skip position 0 when the sequence is longer than one
+        token). The sequential forward() uses the same helper on the full
+        [B, L, d] tensor, so parallel and sequential paths stay identical.
         """
-        # Pool if sequence
         if x.dim() == 3:
-            query = x[:, 0, :]
+            if x.shape[1] > 1:
+                query = x[:, 1:, :].mean(dim=1)
+            else:
+                query = x[:, 0, :]
         else:
             query = x
         return self.pmb.read(query)

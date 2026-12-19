@@ -60,9 +60,17 @@ class ChatTemplate:
     USER_TOKEN = "<|user|>"
     ASSISTANT_TOKEN = "<|assistant|>"
     END_TOKEN = "<|end|>"
+    # Tool result message boundary. Tool calls are written by the assistant as
+    # `calc(<expression>)`; the runtime executes them and inserts a TOOL turn
+    # framed by these two markers.
+    TOOL_START_TOKEN = "<|tool_start|>"
+    TOOL_END_TOKEN = "<|tool_end|>"
     
     # All special tokens for the chat format
-    SPECIAL_TOKENS = [SYSTEM_TOKEN, USER_TOKEN, ASSISTANT_TOKEN, END_TOKEN]
+    SPECIAL_TOKENS = [
+        SYSTEM_TOKEN, USER_TOKEN, ASSISTANT_TOKEN, END_TOKEN,
+        TOOL_START_TOKEN, TOOL_END_TOKEN,
+    ]
     
     def __init__(self, add_generation_prompt: bool = True):
         self.add_generation_prompt = add_generation_prompt
@@ -86,7 +94,9 @@ class ChatTemplate:
             elif msg.role == Role.ASSISTANT:
                 parts.append(f"{self.ASSISTANT_TOKEN}\n{msg.content}\n{self.END_TOKEN}")
             elif msg.role == Role.TOOL:
-                parts.append(f"{self.SYSTEM_TOKEN}\nTool: {msg.content}\n{self.END_TOKEN}")
+                parts.append(
+                    f"{self.TOOL_START_TOKEN}\n{msg.content}\n{self.TOOL_END_TOKEN}"
+                )
         
         # Add generation prompt (for assistant to continue)
         if self.add_generation_prompt:
@@ -175,10 +185,21 @@ class Conversation:
         """Add a user message to the conversation."""
         self.messages.append(Message(Role.USER, message))
     
+    def add_tool_message(self, content: str):
+        """Add a tool result message (framed by tool_start/tool_end)."""
+        self.messages.append(Message(Role.TOOL, content))
+
     def add_assistant_message(self, message: str):
         """Add an assistant message to the conversation."""
         self.messages.append(Message(Role.ASSISTANT, message))
-        self.history.append((self.messages[-2].content, message))
+        # The matching user turn is the last USER message, not necessarily
+        # messages[-2] (a tool turn may sit between user and assistant).
+        last_user = message
+        for m in reversed(self.messages[:-1]):
+            if m.role == Role.USER:
+                last_user = m.content
+                break
+        self.history.append((last_user, message))
         
         # Trim history if too long
         if len(self.history) > self.max_history_turns:
