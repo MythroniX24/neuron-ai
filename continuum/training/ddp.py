@@ -84,10 +84,11 @@ DEFAULTS = {
     "max_seq_len": 512,  # same as the notebook v4 cache (seq_len_end=384)
     "backend": None,  # nccl on GPU, gloo on CPU
     "ddp_timeout_min": 30,  # process-group timeout; 10 min (torch default) is tight on T4
-    # ⚡ SPEED: compile each rank's training forward (torch.compile, default
-    # mode). Falls back to eager on the first failure, so it can never kill a
-    # run. Math is unchanged.
-    "compile_model": True,
+    # ⚡ FIX: DDP training forward must stay eager. On Kaggle T4, the
+    # torch.compile forward left an AOTAutograd graph whose backward failed
+    # (InductorError, then "Trying to backward through the graph a second
+    # time"). Eager DDP trains reliably; math is unchanged.
+    "compile_model": False,
     # ⚡ QUALITY: average the last 2 epochs' weights (SWA) and keep them when
     # they beat the best single epoch. No extra training compute.
     "use_swa": True,
@@ -338,7 +339,7 @@ def _train_rank(rank, world_size, cfg, device, backend):
     model._train_parallel = True
     # ⚡ SPEED: compile the INNER module's training forward before DDP wraps
     # it (PyTorch's recommended order). Any compile failure falls back to eager.
-    if cfg.get("compile_model", True):
+    if cfg.get("compile_model", False):
         _enable_compiled_forward(model, device, backend)
     # The halting head is unused on the fast training path, so DDP must be told
     # that some parameters get no gradient.
